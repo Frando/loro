@@ -92,7 +92,16 @@ impl DocState {
         mut stop_on_broken: impl FnMut(&ContainerID, ContainerType) -> bool,
     ) -> ParentChainWalk {
         let mut passes_mergeable = false;
+        let mut steps = 0;
         loop {
+            steps += 1;
+            if self.arena.walk_is_in_a_cycle(steps) {
+                // A parent cycle (from crafted ops) never reaches a root.
+                return ParentChainWalk {
+                    outcome: ParentChainOutcome::Detached,
+                    passes_mergeable,
+                };
+            }
             if let Some(visited) = visited.as_deref_mut() {
                 visited.push(idx);
             }

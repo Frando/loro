@@ -213,6 +213,9 @@ enum ParentStep {
     Root,
     Parent(ContainerIdx),
     Unknown,
+    /// The parent links form a cycle, which crafted ops of two peers can
+    /// build. A container in a cycle has no depth.
+    Cycle,
 }
 
 impl ArenaContainers {
@@ -353,16 +356,14 @@ impl ArenaContainers {
         }
     }
 
-    fn depth_step(&self, c: ContainerIdx, steps: usize, target: ContainerIdx) -> ParentStep {
+    fn depth_step(&self, c: ContainerIdx, steps: usize) -> ParentStep {
         if let Some(d) = self.depth[c.to_index() as usize] {
             return ParentStep::Depth(d);
         }
         // A chain longer than the arena means the parent links form a cycle.
-        assert!(
-            steps <= self.container_idx_to_id.len(),
-            "InternalError: the parent links of {:?} form a cycle",
-            self.container_id(target)
-        );
+        if steps > self.container_idx_to_id.len() {
+            return ParentStep::Cycle;
+        }
         match self.parents.get(&c).copied() {
             Some(Some(p)) => ParentStep::Parent(p),
             Some(None) => ParentStep::Root,
@@ -383,7 +384,7 @@ impl ArenaContainers {
         let mut chain = Vec::new();
         let mut c = target;
         let mut depth = loop {
-            match self.depth_step(c, chain.len() + 1, target) {
+            match self.depth_step(c, chain.len() + 1) {
                 ParentStep::Depth(d) => break d,
                 ParentStep::Root => {
                     let d = NonZeroU32::MIN;
@@ -394,7 +395,7 @@ impl ArenaContainers {
                     chain.push(c);
                     c = p;
                 }
-                ParentStep::Unknown => return None,
+                ParentStep::Unknown | ParentStep::Cycle => return None,
             }
         };
         while let Some(c) = chain.pop() {
@@ -782,13 +783,28 @@ impl SharedArena {
         self.inner.containers.read().parents.get(&child).copied()
     }
 
+    /// Whether a walk up the parent links that took `steps` steps is in a cycle: it is
+    /// longer than the arena. Only crafted ops of two peers can link containers into a
+    /// cycle. Cheap for the short walks of honest documents.
+    pub(crate) fn walk_is_in_a_cycle(&self, steps: usize) -> bool {
+        steps > 1024 && steps > self.inner.containers.read().container_idx_to_id.len() + 1
+    }
+
     /// Call `f` on each ancestor of `container`, including `container` itself.
     ///
     /// f(ContainerIdx, is_first)
+    ///
+    /// Stops when the walk is longer than the arena, so a parent cycle from crafted ops
+    /// cannot loop forever.
     pub fn with_ancestors(&self, container: ContainerIdx, mut f: impl FnMut(ContainerIdx, bool)) {
         let mut container = Some(container);
         let mut is_first = true;
+        let mut steps = 0;
         while let Some(c) = container {
+            steps += 1;
+            if self.walk_is_in_a_cycle(steps) {
+                break;
+            }
             f(c, is_first);
             is_first = false;
             container = self.get_parent(c)
@@ -1008,9 +1024,10 @@ impl SharedArena {
         let mut steps = 0usize;
         loop {
             steps += 1;
-            let step = self.inner.containers.read().depth_step(c, steps, container);
+            let step = self.inner.containers.read().depth_step(c, steps);
             match step {
                 ParentStep::Depth(_) | ParentStep::Root => break,
+                ParentStep::Cycle => return None,
                 ParentStep::Parent(p) => c = p,
                 ParentStep::Unknown => match self.resolve_parent(c) {
                     Some(Some(p)) => c = p,
@@ -1217,9 +1234,9 @@ mod tests {
         }
     }
 
+    /// Crafted ops of two peers can link containers into a cycle. They have no depth.
     #[test]
-    #[should_panic(expected = "form a cycle")]
-    fn a_parent_cycle_fails_fast() {
+    fn a_parent_cycle_has_no_depth() {
         let arena = SharedArena::new();
         let a =
             arena.register_container(&ContainerID::new_normal(ID::new(1, 0), ContainerType::Map));
@@ -1227,7 +1244,10 @@ mod tests {
             arena.register_container(&ContainerID::new_normal(ID::new(1, 1), ContainerType::Map));
         arena.set_parent(a, Some(b));
         arena.set_parent(b, Some(a));
-        arena.get_depth(a);
+        assert_eq!(arena.get_depth(a), None);
+        let mut ancestors = 0;
+        arena.with_ancestors(a, |_, _| ancestors += 1);
+        assert!(ancestors <= 1026);
     }
 
     /// Without an op log to ask, an unknown parent is still an internal error.
