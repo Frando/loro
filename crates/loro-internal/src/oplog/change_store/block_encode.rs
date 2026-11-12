@@ -1561,7 +1561,10 @@ mod test {
 
         let map = doc.get_map("map");
         let text = doc.get_text("text");
-        for (i, ts) in [0i64, 1, -1, -123456789, i64::MIN, i64::MAX]
+        // The receiver refuses timestamps beyond MAX_ABS_TIMESTAMP, whose
+        // deltas can overflow the block encoder.
+        let max = crate::oplog::known_history::MAX_ABS_TIMESTAMP;
+        for (i, ts) in [0i64, 1, -1, -123456789, -max, max]
             .into_iter()
             .enumerate()
         {
