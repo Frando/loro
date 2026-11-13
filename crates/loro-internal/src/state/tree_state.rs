@@ -2001,8 +2001,8 @@ mod snapshot {
             let mut tree = TreeState::new(idx, ctx.peer);
             let encoded: EncodedTree = serde_columnar::from_bytes(bytes)
                 .map_err(|e| state_decode_error(format!("{CTX}: invalid metadata: {e}")))?;
-            let fractional_indexes =
-                PositionArena::decode(&encoded.fractional_indexes)?.try_parse_to_positions()?;
+            let fractional_indexes = PositionArena::decode(&encoded.fractional_indexes)?
+                .try_parse_to_positions(bytes.len())?;
             if encoded.node_ids.len() != encoded.nodes.len() {
                 return Err(err("node id/node length mismatch"));
             }
