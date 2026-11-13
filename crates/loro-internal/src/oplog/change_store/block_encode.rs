@@ -880,7 +880,7 @@ pub fn decode_block(
         header_on_stack = decode_header_from_doc(&doc)?;
         &header_on_stack
     };
-    decode_block_from_doc(&doc, shared_arena, header)
+    decode_block_from_doc(&doc, m_bytes.len(), shared_arena, header)
 }
 
 /// One postcard parse, then the version-vector short circuit or a full decode.
@@ -894,11 +894,14 @@ pub(super) fn decode_block_bytes_once(
     if covered(&header) {
         return Ok(None);
     }
-    Ok(Some(decode_block_from_doc(&doc, arena, &header)?))
+    Ok(Some(decode_block_from_doc(&doc, bytes.len(), arena, &header)?))
 }
 
+/// `encoded_len` is the size of the block's bytes, which bounds how far its
+/// positions may expand.
 fn decode_block_from_doc(
     doc: &EncodedBlock<'_>,
+    encoded_len: usize,
     shared_arena: &SharedArena,
     header: &ChangesBlockHeader,
 ) -> LoroResult<Vec<Change>> {
@@ -926,7 +929,7 @@ fn decode_block_from_doc(
     let positions = if doc.positions.is_empty() {
         Vec::new()
     } else {
-        PositionArena::decode_v2(doc.positions.as_ref())?.try_parse_to_positions()?
+        PositionArena::decode_v2(doc.positions.as_ref())?.try_parse_to_positions(encoded_len)?
     };
     // Text values are substrings of `values`, so its length bounds the text.
     let mut buffers = DecodedBlockBuffers::new(doc.values.len());
