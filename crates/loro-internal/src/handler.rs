@@ -175,6 +175,20 @@ fn value_to_value_or_handler(inner: &BasicHandler, value: LoroValue) -> ValueOrH
     }
 }
 
+/// Returns `value` at `key` of map `inner` as a user sees it: a marker as its mergeable child.
+fn map_value_to_value_or_handler(
+    inner: &BasicHandler,
+    key: &str,
+    value: LoroValue,
+) -> ValueOrHandler {
+    match (inner.doc.arena).mergeable_child(inner.container_idx, &inner.id, key, &value) {
+        Some((id, idx)) => {
+            ValueOrHandler::Handler(Handler::new_registered(id, idx, inner.doc.clone()))
+        }
+        None => value_to_value_or_handler(inner, value),
+    }
+}
+
 /// Reject inserting a container that is attached to another doc, either directly
 /// or nested inside a detached container, or a copy that would need to create an
 /// unknown container.
@@ -1267,9 +1281,15 @@ impl Handler {
     }
 
     pub(crate) fn new_attached(id: ContainerID, doc: LoroDoc) -> Self {
+        let idx = doc.arena.register_container(&id);
+        Self::new_registered(id, idx, doc)
+    }
+
+    /// Returns the handler of container `id`, registered in `doc`'s arena as `idx`.
+    fn new_registered(id: ContainerID, idx: ContainerIdx, doc: LoroDoc) -> Self {
         let kind = id.container_type();
         let handler = BasicHandler {
-            container_idx: doc.arena.register_container(&id),
+            container_idx: idx,
             id,
             doc,
         };
@@ -3578,6 +3598,27 @@ impl ListHandler {
         }
     }
 
+    /// Iterates over the elements with the id of each element's insert op.
+    ///
+    /// A detached list has no ids: its elements are not visited.
+    pub fn for_each_with_id<I>(&self, mut f: I)
+    where
+        I: FnMut(ID, ValueOrHandler),
+    {
+        let MaybeDetached::Attached(inner) = &self.inner else {
+            return;
+        };
+        let temp = inner.with_state(|state| {
+            let l = state.as_list_state().unwrap();
+            l.iter_with_id()
+                .map(|e| (e.id.id(), e.v.clone()))
+                .collect::<Vec<_>>()
+        });
+        for (id, v) in temp {
+            f(id, value_to_value_or_handler(inner, v));
+        }
+    }
+
     pub fn get_cursor(&self, pos: usize, side: Side) -> Option<Cursor> {
         match &self.inner {
             MaybeDetached::Detached(_) => None,
@@ -4670,12 +4711,8 @@ impl MapHandler {
                         .get_map_entries(inner.container_idx)
                         .into_iter()
                         .map(|(key, value)| {
-                            let translated = loro_common::translate_mergeable_marker_value(
-                                &inner.id,
-                                key.as_ref(),
-                                value,
-                            );
-                            (key, value_to_value_or_handler(inner, translated))
+                            let v = map_value_to_value_or_handler(inner, &key, value);
+                            (key, v)
                         })
                         .collect::<Vec<_>>()
                 });
@@ -4684,6 +4721,27 @@ impl MapHandler {
                     f(&k, v);
                 }
             }
+        }
+    }
+
+    /// Iterates over the entries with the peer of each entry's last edit.
+    ///
+    /// A detached map has no editors: its entries are not visited.
+    pub fn for_each_with_editor<I>(&self, mut f: I)
+    where
+        I: FnMut(&str, ValueOrHandler, PeerID),
+    {
+        let MaybeDetached::Attached(inner) = &self.inner else {
+            return;
+        };
+        let temp = inner.with_state(|state| {
+            let m = state.as_map_state().unwrap();
+            m.iter()
+                .filter_map(|(key, v)| Some((key.clone(), v.value.clone()?, v.peer)))
+                .collect::<Vec<_>>()
+        });
+        for (k, v, peer) in temp {
+            f(&k, map_value_to_value_or_handler(inner, &k, v), peer);
         }
     }
 
@@ -4786,8 +4844,7 @@ impl MapHandler {
             MaybeDetached::Attached(inner) => {
                 let value = inner
                     .with_doc_state(|state| state.get_map_value_by_key(inner.container_idx, key))?;
-                let value = loro_common::translate_mergeable_marker_value(&inner.id, key, value);
-                Some(value_to_value_or_handler(inner, value))
+                Some(map_value_to_value_or_handler(inner, key, value))
             }
         }
     }
@@ -5041,14 +5098,7 @@ impl MapHandler {
                 state
                     .get_map_entries(a.container_idx)
                     .into_iter()
-                    .map(|(key, value)| {
-                        let translated = loro_common::translate_mergeable_marker_value(
-                            &a.id,
-                            key.as_ref(),
-                            value,
-                        );
-                        value_to_value_or_handler(a, translated)
-                    })
+                    .map(|(key, value)| map_value_to_value_or_handler(a, &key, value))
                     .collect()
             }),
         };
