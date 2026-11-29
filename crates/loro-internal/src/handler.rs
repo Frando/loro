@@ -4066,6 +4066,16 @@ impl MapHandler {
             state.as_map_state().unwrap().get_last_edit_peer(key)
         })
     }
+
+    /// The idlp of the last write of `key`, deletes included; `None` when detached.
+    pub fn get_last_edit_idlp(&self, key: &str) -> Option<IdLp> {
+        match &self.inner {
+            MaybeDetached::Detached(_) => None,
+            MaybeDetached::Attached(a) => {
+                a.with_state(|state| state.as_map_state().unwrap().get_last_edit_idlp(key))
+            }
+        }
+    }
 }
 
 #[cfg_attr(target_arch = "wasm32", inline(never))]
