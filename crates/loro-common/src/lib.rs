@@ -522,13 +522,19 @@ pub fn translate_mergeable_marker_value(
 }
 
 fn mergeable_marker_crc24(parent: &ContainerID, key: &str, kind: ContainerType) -> [u8; 3] {
-    let mut input = Vec::new();
-    input.extend_from_slice(MERGEABLE_MARKER_CRC_DOMAIN);
-    write_len_prefixed_segment(&mut input, &parent.to_bytes());
-    write_len_prefixed_segment(&mut input, key.as_bytes());
-    input.push(kind.to_u8());
+    // The CRC runs over the bytes as they are written, so no buffer is built. The input is
+    // `DOMAIN + len(parent) + parent + len(key) + key + kind`, lengths in LEB128.
+    let mut len = ByteCount(0);
+    parent.encode(&mut len).unwrap();
+    let mut crc = Crc32::new();
+    crc.update(MERGEABLE_MARKER_CRC_DOMAIN);
+    leb128::write::unsigned(&mut crc, len.0).unwrap();
+    parent.encode(&mut crc).unwrap();
+    leb128::write::unsigned(&mut crc, key.len() as u64).unwrap();
+    crc.update(key.as_bytes());
+    crc.update(&[kind.to_u8()]);
 
-    let crc = crc32(&input) & 0x00ff_ffff;
+    let crc = crc.finish() & 0x00ff_ffff;
     [
         ((crc >> 16) & 0xff) as u8,
         ((crc >> 8) & 0xff) as u8,
@@ -536,16 +542,67 @@ fn mergeable_marker_crc24(parent: &ContainerID, key: &str, kind: ContainerType) 
     ]
 }
 
-fn crc32(bytes: &[u8]) -> u32 {
-    let mut crc = 0xffff_ffff_u32;
-    for &byte in bytes {
-        crc ^= u32::from(byte);
-        for _ in 0..8 {
+/// Counts the bytes written to it.
+struct ByteCount(u64);
+
+impl Write for ByteCount {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 += buf.len() as u64;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// CRC-32 (IEEE, reflected polynomial `0xedb88320`), one table lookup per byte.
+struct Crc32(u32);
+
+const CRC32_TABLE: [u32; 256] = {
+    let mut table = [0u32; 256];
+    let mut i = 0;
+    while i < 256 {
+        let mut crc = i as u32;
+        let mut bit = 0;
+        while bit < 8 {
             let mask = (crc & 1).wrapping_neg();
             crc = (crc >> 1) ^ (0xedb8_8320 & mask);
+            bit += 1;
         }
+        table[i] = crc;
+        i += 1;
     }
-    !crc
+    table
+};
+
+impl Crc32 {
+    fn new() -> Self {
+        Self(0xffff_ffff)
+    }
+
+    fn update(&mut self, bytes: &[u8]) {
+        let mut crc = self.0;
+        for &byte in bytes {
+            crc = (crc >> 8) ^ CRC32_TABLE[((crc ^ u32::from(byte)) & 0xff) as usize];
+        }
+        self.0 = crc;
+    }
+
+    fn finish(&self) -> u32 {
+        !self.0
+    }
+}
+
+impl Write for Crc32 {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.update(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 impl CompactId {
@@ -1306,6 +1363,65 @@ pub mod wasm {
         fn try_from(value: JsValue) -> Result<Self, Self::Error> {
             let id = value.as_string().unwrap();
             TreeID::try_from(id.as_str())
+        }
+    }
+}
+
+#[cfg(test)]
+mod crc_test {
+    use super::*;
+
+    /// The CRC-32 one bit at a time, as markers were first computed.
+    fn bitwise(bytes: &[u8]) -> u32 {
+        let mut crc = 0xffff_ffff_u32;
+        for &byte in bytes {
+            crc ^= u32::from(byte);
+            for _ in 0..8 {
+                let mask = (crc & 1).wrapping_neg();
+                crc = (crc >> 1) ^ (0xedb8_8320 & mask);
+            }
+        }
+        !crc
+    }
+
+    fn table(bytes: &[u8]) -> u32 {
+        let mut crc = Crc32::new();
+        crc.update(bytes);
+        crc.finish()
+    }
+
+    #[test]
+    fn table_crc_matches_bitwise() {
+        assert_eq!(table(b"123456789"), 0xcbf4_3926);
+        let bytes: Vec<u8> = (0..1024u32)
+            .map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8)
+            .collect();
+        for n in [0, 1, 2, 7, 8, 63, 64, 255, 1024] {
+            assert_eq!(table(&bytes[..n]), bitwise(&bytes[..n]), "{n} bytes");
+        }
+    }
+
+    #[test]
+    fn marker_digest_unchanged() {
+        let long = "k".repeat(300);
+        let parents = [
+            ContainerID::new_root("root", ContainerType::Map),
+            ContainerID::new_root(&"r".repeat(200), ContainerType::Map),
+            ContainerID::new_normal(ID::new(u64::MAX - 3, 1234), ContainerType::Map),
+        ];
+        for parent in &parents {
+            for key in ["", "body.t", long.as_str()] {
+                for kind in [ContainerType::Text, ContainerType::Map, ContainerType::List] {
+                    let mut input = Vec::new();
+                    input.extend_from_slice(MERGEABLE_MARKER_CRC_DOMAIN);
+                    write_len_prefixed_segment(&mut input, &parent.to_bytes());
+                    write_len_prefixed_segment(&mut input, key.as_bytes());
+                    input.push(kind.to_u8());
+                    let crc = bitwise(&input) & 0x00ff_ffff;
+                    let want = [(crc >> 16) as u8, (crc >> 8) as u8, crc as u8];
+                    assert_eq!(mergeable_marker_crc24(parent, key, kind), want);
+                }
+            }
         }
     }
 }
