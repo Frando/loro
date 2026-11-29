@@ -2908,6 +2908,13 @@ impl LoroMap {
     pub fn get_last_editor(&self, key: &str) -> Option<PeerID> {
         self.handler.get_last_editor(key)
     }
+
+    /// Get the [`IdLp`] (lamport and peer) of the last write of `key`, deletes included.
+    ///
+    /// `None` for a key never written, or on a detached map.
+    pub fn get_last_edit_idlp(&self, key: &str) -> Option<IdLp> {
+        self.handler.get_last_edit_idlp(key)
+    }
 }
 
 impl Default for LoroMap {
