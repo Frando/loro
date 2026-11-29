@@ -4675,16 +4675,13 @@ impl MapHandler {
                                 key.as_ref(),
                                 value,
                             );
-                            (
-                                key.to_string(),
-                                value_to_value_or_handler(inner, translated),
-                            )
+                            (key, value_to_value_or_handler(inner, translated))
                         })
                         .collect::<Vec<_>>()
                 });
 
-                for (k, v) in temp.into_iter() {
-                    f(&k, v.clone());
+                for (k, v) in temp {
+                    f(&k, v);
                 }
             }
         }

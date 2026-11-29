@@ -88,11 +88,6 @@ pub struct CompactId {
 /// every op header, snapshot, and event path.
 pub const MERGEABLE_NAMESPACE_PREFIX: &str = "🤝:";
 
-fn write_len_prefixed_segment(out: &mut Vec<u8>, bytes: &[u8]) {
-    leb128::write::unsigned(out, bytes.len() as u64).unwrap();
-    out.extend_from_slice(bytes);
-}
-
 fn push_mergeable_escaped(out: &mut String, segment: &str) {
     for ch in segment.chars() {
         match ch {
@@ -1384,6 +1379,11 @@ mod crc_test {
         !crc
     }
 
+    fn write_len_prefixed_segment(out: &mut Vec<u8>, bytes: &[u8]) {
+        leb128::write::unsigned(out, bytes.len() as u64).unwrap();
+        out.extend_from_slice(bytes);
+    }
+
     fn table(bytes: &[u8]) -> u32 {
         let mut crc = Crc32::new();
         crc.update(bytes);
@@ -1406,7 +1406,9 @@ mod crc_test {
         let long = "k".repeat(300);
         let parents = [
             ContainerID::new_root("root", ContainerType::Map),
-            ContainerID::new_root(&"r".repeat(200), ContainerType::Map),
+            // Short root names only: a long one would enter the string cache that
+            // `test_long_string_cache_drop` counts.
+            ContainerID::new_root("r", ContainerType::Text),
             ContainerID::new_normal(ID::new(u64::MAX - 3, 1234), ContainerType::Map),
         ];
         for parent in &parents {
