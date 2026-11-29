@@ -2165,6 +2165,18 @@ impl LoroList {
             f(ValueOrContainer::from(v));
         })
     }
+
+    /// Iterates over the elements with the id of each element's insert op, the one
+    /// [`get_id_at`](Self::get_id_at) returns.
+    ///
+    /// A detached list has no ids: its elements are not visited.
+    pub fn for_each_with_id<I>(&self, mut f: I)
+    where
+        I: FnMut(ID, ValueOrContainer),
+    {
+        self.handler
+            .for_each_with_id(|id, v| f(id, ValueOrContainer::from(v)))
+    }
 }
 
 /// LoroMap container.
@@ -2346,6 +2358,18 @@ impl LoroMap {
         self.handler.for_each(|k, v| {
             f(k, ValueOrContainer::from(v));
         })
+    }
+
+    /// Iterates over the key-value pairs with the peer of each entry's last edit, the one
+    /// [`get_last_editor`](Self::get_last_editor) returns.
+    ///
+    /// A detached map has no editors: its entries are not visited.
+    pub fn for_each_with_editor<I>(&self, mut f: I)
+    where
+        I: FnMut(&str, ValueOrContainer, PeerID),
+    {
+        self.handler
+            .for_each_with_editor(|k, v, peer| f(k, ValueOrContainer::from(v), peer))
     }
 }
 

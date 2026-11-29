@@ -1,0 +1,115 @@
+//! The walks that return ids or editors with the values, against the lookups per element.
+
+use loro::{
+    ContainerTrait, ContainerType, ExportMode, LoroDoc, LoroMap, LoroValue, ValueOrContainer,
+};
+use loro_common::mergeable_marker;
+
+fn doc(peer: u64) -> LoroDoc {
+    let d = LoroDoc::new();
+    d.set_peer_id(peer).unwrap();
+    d
+}
+
+fn sync(a: &LoroDoc, b: &LoroDoc) {
+    a.import(&b.export(ExportMode::updates(&a.oplog_vv())).unwrap())
+        .unwrap();
+    b.import(&a.export(ExportMode::updates(&b.oplog_vv())).unwrap())
+        .unwrap();
+}
+
+fn entries(m: &LoroMap) -> Vec<(String, ValueOrContainer, u64)> {
+    let mut out = Vec::new();
+    m.for_each_with_editor(|k, v, peer| out.push((k.to_string(), v, peer)));
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
+}
+
+fn shown(v: &ValueOrContainer) -> LoroValue {
+    match v {
+        ValueOrContainer::Value(v) => v.clone(),
+        ValueOrContainer::Container(c) => LoroValue::Container(c.id()),
+    }
+}
+
+#[test]
+fn list_walk_matches_ids_and_values() {
+    let a = doc(1);
+    let b = doc(2);
+    let la = a.get_list("l");
+    let lb = b.get_list("l");
+    la.insert(0, 1).unwrap();
+    la.insert_container(1, LoroMap::new()).unwrap();
+    lb.insert(0, "b").unwrap();
+    lb.insert(1, "c").unwrap();
+    a.commit();
+    b.commit();
+    sync(&a, &b);
+    la.delete(1, 1).unwrap();
+    a.commit();
+    sync(&a, &b);
+    for l in [&la, &lb] {
+        let mut walked = Vec::new();
+        l.for_each_with_id(|id, v| walked.push((id, shown(&v))));
+        let looked: Vec<_> = (0..l.len())
+            .map(|i| (l.get_id_at(i).unwrap(), shown(&l.get(i).unwrap())))
+            .collect();
+        assert_eq!(walked, looked);
+        assert_eq!(walked.len(), 3);
+    }
+}
+
+#[test]
+fn map_walk_matches_editors_and_children() {
+    let a = doc(1);
+    let b = doc(2);
+    let ma = a.get_map("m");
+    ma.insert("x", 1).unwrap();
+    ma.ensure_mergeable_text("t")
+        .unwrap()
+        .insert(0, "hi")
+        .unwrap();
+    a.commit();
+    sync(&a, &b);
+    let mb = b.get_map("m");
+    mb.insert("x", 2).unwrap();
+    mb.insert("y", 3).unwrap();
+    mb.delete("y").unwrap();
+    b.commit();
+    sync(&a, &b);
+    for m in [&ma, &mb] {
+        let got = entries(m);
+        let keys: Vec<_> = got.iter().map(|e| e.0.as_str()).collect();
+        assert_eq!(keys, ["t", "x"]);
+        for (k, v, peer) in &got {
+            assert_eq!(Some(*peer), m.get_last_editor(k));
+            assert_eq!(shown(v), shown(&m.get(k).unwrap()));
+        }
+        assert_eq!(
+            shown(&got[0].1),
+            LoroValue::Container(ma.ensure_mergeable_text("t").unwrap().id())
+        );
+    }
+}
+
+#[test]
+fn walk_does_not_activate_copied_or_replaced_markers() {
+    let d = doc(1);
+    let m = d.get_map("m");
+    m.ensure_mergeable_map("c").unwrap();
+    assert!(matches!(entries(&m)[0].1, ValueOrContainer::Container(_)));
+    let copy = mergeable_marker(&m.id(), "c", ContainerType::Map);
+    m.insert("d", copy.clone()).unwrap();
+    d.get_map("n").insert("c", copy.clone()).unwrap();
+    m.insert("c", mergeable_marker(&m.id(), "c", ContainerType::List))
+        .unwrap();
+    let got = entries(&m);
+    let ValueOrContainer::Container(c) = &got[0].1 else {
+        panic!("a marker for a list at c is a list");
+    };
+    assert_eq!(c.id().container_type(), ContainerType::List);
+    assert_eq!(shown(&got[1].1), copy);
+    assert_eq!(shown(&entries(&d.get_map("n"))[0].1), copy);
+    m.insert("c", LoroValue::Binary(vec![0; 8].into())).unwrap();
+    assert!(matches!(entries(&m)[0].1, ValueOrContainer::Value(_)));
+}

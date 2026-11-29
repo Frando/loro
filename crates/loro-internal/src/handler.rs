@@ -3228,6 +3228,28 @@ impl ListHandler {
                 .map(|x| x.id())
         })
     }
+
+    /// Iterates over the elements with the id of each element's insert op.
+    ///
+    /// A detached list has no ids: its elements are not visited.
+    pub fn for_each_with_id<I>(&self, mut f: I)
+    where
+        I: FnMut(ID, ValueOrHandler),
+    {
+        let MaybeDetached::Attached(inner) = &self.inner else {
+            return;
+        };
+        let temp = inner.with_state(|state| {
+            let l = state.as_list_state().unwrap();
+            l.iter_with_id()
+                .map(|e| (e.id.id(), e.v.clone()))
+                .collect::<Vec<_>>()
+        });
+        let mut shared = None;
+        for (id, v) in temp {
+            f(id, value_to_shared_handler(inner, &mut shared, v));
+        }
+    }
 }
 
 impl MovableListHandler {
@@ -3783,6 +3805,29 @@ impl MapHandler {
                     f(&k, v);
                 }
             }
+        }
+    }
+
+    /// Iterates over the entries with the peer of each entry's last edit.
+    ///
+    /// A detached map has no editors: its entries are not visited.
+    pub fn for_each_with_editor<I>(&self, mut f: I)
+    where
+        I: FnMut(&str, ValueOrHandler, PeerID),
+    {
+        let MaybeDetached::Attached(inner) = &self.inner else {
+            return;
+        };
+        let temp = inner.with_state(|state| {
+            let m = state.as_map_state().unwrap();
+            m.iter()
+                .filter_map(|(key, v)| Some((key.clone(), v.value.clone()?, v.peer)))
+                .collect::<Vec<_>>()
+        });
+        let mut shared = None;
+        for (k, v, peer) in temp {
+            let v = translate_map_value(&inner.id, &k, &v);
+            f(&k, value_to_shared_handler(inner, &mut shared, v), peer);
         }
     }
 
