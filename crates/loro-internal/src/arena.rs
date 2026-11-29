@@ -13,7 +13,7 @@ use crate::{
     op::{InnerContent, ListSlice, Op, RawOp, RawOpContent, ValueSlice},
 };
 use append_only_bytes::BytesSlice;
-use loro_common::{PeerID, ID};
+use loro_common::{LoroValue, PeerID, ID};
 use rustc_hash::FxHashMap;
 use std::fmt;
 use std::{
@@ -86,7 +86,15 @@ struct InnerSharedArena {
     // inconsistent orders.
     containers: RwLock<ArenaContainers>,
     str: Arc<Mutex<StrArena>>,
+    mergeable: Mutex<MergeableChildren>,
 }
+
+/// The mergeable children found by their markers, per parent and key.
+///
+/// An entry holds the marker it was checked for: another value at the key misses. Container
+/// indices are never freed, so a parent's index keeps naming that parent.
+type MergeableChildren =
+    FxHashMap<ContainerIdx, FxHashMap<Box<str>, ([u8; 8], ContainerID, ContainerIdx)>>;
 
 impl fmt::Debug for InnerSharedArena {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -364,8 +372,38 @@ impl SharedArena {
                     }
                 }),
                 str: self.inner.str.clone(),
+                mergeable: Default::default(),
             }),
         }
+    }
+
+    /// Returns the mergeable child that marker `value` at `key` of map `parent` activates.
+    ///
+    /// `None` when `value` is no valid marker there.
+    pub(crate) fn mergeable_child(
+        &self,
+        parent: ContainerIdx,
+        parent_id: &ContainerID,
+        key: &str,
+        value: &LoroValue,
+    ) -> Option<(ContainerID, ContainerIdx)> {
+        let LoroValue::Binary(b) = value else {
+            return None;
+        };
+        let marker: [u8; 8] = b.as_slice().try_into().ok()?;
+        let hit = (self.inner.mergeable.lock().get(&parent))
+            .and_then(|keys| keys.get(key))
+            .filter(|(m, _, _)| *m == marker)
+            .map(|(_, id, idx)| (id.clone(), *idx));
+        if hit.is_some() {
+            return hit;
+        }
+        let kind = loro_common::parse_mergeable_marker(parent_id, key, value)?;
+        let id = ContainerID::new_mergeable(parent_id, key, kind);
+        let idx = self.register_container(&id);
+        (self.inner.mergeable.lock().entry(parent).or_default())
+            .insert(key.into(), (marker, id.clone(), idx));
+        Some((id, idx))
     }
 
     /// See [`ArenaExtent`].
