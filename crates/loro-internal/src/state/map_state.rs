@@ -561,6 +561,11 @@ impl MapState {
     pub fn get_last_edit_peer(&self, key: &str) -> Option<PeerID> {
         self.map.get_str(key).map(|v| v.peer)
     }
+
+    /// The idlp of the last write of `key`, deletes included.
+    pub fn get_last_edit_idlp(&self, key: &str) -> Option<IdLp> {
+        self.map.get(&key.into()).map(|v| IdLp::new(v.peer, v.lamp))
+    }
 }
 
 mod snapshot {
