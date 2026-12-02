@@ -20,7 +20,11 @@ fn sync(a: &LoroDoc, b: &LoroDoc) {
 
 fn entries(m: &LoroMap) -> Vec<(String, ValueOrContainer, u64)> {
     let mut out = Vec::new();
-    m.for_each_with_editor(|k, v, peer| out.push((k.to_string(), v, peer)));
+    m.for_each_with_editor(|k, v, peer| {
+        if let Some(v) = v {
+            out.push((k.to_string(), v, peer));
+        }
+    });
     out.sort_by(|a, b| a.0.cmp(&b.0));
     out
 }
@@ -89,6 +93,14 @@ fn map_walk_matches_editors_and_children() {
             shown(&got[0].1),
             LoroValue::Container(ma.ensure_mergeable_text("t").unwrap().id())
         );
+        let mut deleted = Vec::new();
+        m.for_each_with_editor(|k, v, peer| {
+            if v.is_none() {
+                deleted.push((k.to_string(), peer));
+            }
+        });
+        assert_eq!(deleted, [("y".to_string(), 2)]);
+        assert_eq!(m.get_last_editor("y"), Some(2));
     }
 }
 
