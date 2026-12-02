@@ -1097,6 +1097,11 @@ impl RichtextState {
     }
 
     #[inline]
+    pub fn text_and_marks(&mut self) -> (String, Vec<crate::handler::TextMark>) {
+        self.state.get_mut().text_and_marks()
+    }
+
+    #[inline]
     pub(crate) fn get_stable_position(
         &mut self,
         event_index: usize,

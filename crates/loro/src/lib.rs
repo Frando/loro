@@ -59,7 +59,7 @@ pub use loro_internal::delta::{TreeDeltaItem, TreeDiff, TreeDiffItem, TreeExtern
 pub use loro_internal::encoding::ImportBlobMetadata;
 pub use loro_internal::encoding::{EncodedBlobMode, ExportMode};
 pub use loro_internal::event::{EventTriggerKind, Index};
-pub use loro_internal::handler::TextDelta;
+pub use loro_internal::handler::{TextDelta, TextMark};
 pub use loro_internal::json;
 pub use loro_internal::json::{
     FutureOp as JsonFutureOp, FutureOpWrapper as JsonFutureOpWrapper, JsonChange, JsonOp,
@@ -3391,6 +3391,13 @@ impl LoroText {
     /// ```
     pub fn get_richtext_value(&self) -> LoroValue {
         self.handler.get_richtext_value()
+    }
+
+    /// The text and its marks in one read: each mark with its Unicode range, once per run of
+    /// equal styles (touching ranges of one mark are not joined), null values left out. The
+    /// same content as [`to_delta`](Self::to_delta) without a map per run.
+    pub fn text_and_marks(&self) -> (String, Vec<TextMark>) {
+        self.handler.text_and_marks()
     }
 
     /// Get the text content of the text container.

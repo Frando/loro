@@ -2607,6 +2607,30 @@ impl RichtextState {
         self.tree.iter()
     }
 
+    /// See [`crate::handler::TextHandler::text_and_marks`].
+    pub fn text_and_marks(&self) -> (String, Vec<crate::handler::TextMark>) {
+        self.check_cache();
+        let mut text = String::new();
+        let mut marks = Vec::new();
+        let mut at = 0;
+        for span in self.iter() {
+            let end = at + span.text.len_unicode();
+            for (key, value) in span.attributes.values() {
+                if !value.is_null() {
+                    marks.push(crate::handler::TextMark {
+                        start: at,
+                        end,
+                        key: key.clone(),
+                        value: value.clone(),
+                    });
+                }
+            }
+            text.push_str(span.text.as_str());
+            at = end;
+        }
+        (text, marks)
+    }
+
     pub fn get_richtext_value(&self) -> LoroValue {
         self.check_cache();
         let result = {

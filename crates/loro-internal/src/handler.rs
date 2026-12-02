@@ -568,6 +568,16 @@ impl std::fmt::Debug for TextHandler {
     }
 }
 
+/// A mark on a range of a text, from [`TextHandler::text_and_marks`]: Unicode positions,
+/// `start` included and `end` not.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TextMark {
+    pub start: usize,
+    pub end: usize,
+    pub key: InternalString,
+    pub value: LoroValue,
+}
+
 #[derive(Debug, Clone, EnumAsInner, Deserialize, Serialize, PartialEq)]
 #[serde(untagged)]
 pub enum TextDelta {
@@ -1671,6 +1681,18 @@ impl TextHandler {
             }
             MaybeDetached::Attached(a) => {
                 a.with_state(|state| state.as_richtext_state_mut().unwrap().get_richtext_value())
+            }
+        }
+    }
+
+    /// The text and its marks in one read, without a map per run as
+    /// [`get_richtext_value`](Self::get_richtext_value) builds. A mark is given once per run
+    /// of equal styles, so touching ranges of one mark are not joined; null values are left out.
+    pub fn text_and_marks(&self) -> (String, Vec<TextMark>) {
+        match &self.inner {
+            MaybeDetached::Detached(t) => t.lock().value.text_and_marks(),
+            MaybeDetached::Attached(a) => {
+                a.with_state(|state| state.as_richtext_state_mut().unwrap().text_and_marks())
             }
         }
     }

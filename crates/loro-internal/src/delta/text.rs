@@ -122,6 +122,11 @@ impl StyleMeta {
         self.map.contains_key(key)
     }
 
+    /// The styles with their values, null ones included.
+    pub(crate) fn values(&self) -> impl Iterator<Item = (&InternalString, &LoroValue)> {
+        self.map.iter().map(|(key, item)| (key, &item.value))
+    }
+
     pub(crate) fn to_value(&self) -> LoroValue {
         LoroValue::Map(self.to_map_without_null_value().into())
     }
