@@ -2928,16 +2928,17 @@ impl LoroMap {
         self.handler.get_last_edit_idlp(key)
     }
 
-    /// Iterates over the key-value pairs with the peer of each entry's last edit, the one
-    /// [`get_last_editor`](Self::get_last_editor) returns.
+    /// Iterates over the keys ever written with the peer of each key's last edit, the one
+    /// [`get_last_editor`](Self::get_last_editor) returns. A deleted key is visited with `None`,
+    /// so a walk answers the last editor of every key and no key needs another lookup.
     ///
     /// A detached map has no editors: its entries are not visited.
     pub fn for_each_with_editor<I>(&self, mut f: I)
     where
-        I: FnMut(&str, ValueOrContainer, PeerID),
+        I: FnMut(&str, Option<ValueOrContainer>, PeerID),
     {
         self.handler
-            .for_each_with_editor(|k, v, peer| f(k, ValueOrContainer::from(v), peer))
+            .for_each_with_editor(|k, v, peer| f(k, v.map(ValueOrContainer::from), peer))
     }
 }
 

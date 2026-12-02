@@ -4724,12 +4724,13 @@ impl MapHandler {
         }
     }
 
-    /// Iterates over the entries with the peer of each entry's last edit.
+    /// Iterates over the entries with the peer of each entry's last edit, deleted keys
+    /// included: their value is `None`.
     ///
     /// A detached map has no editors: its entries are not visited.
     pub fn for_each_with_editor<I>(&self, mut f: I)
     where
-        I: FnMut(&str, ValueOrHandler, PeerID),
+        I: FnMut(&str, Option<ValueOrHandler>, PeerID),
     {
         let MaybeDetached::Attached(inner) = &self.inner else {
             return;
@@ -4737,11 +4738,12 @@ impl MapHandler {
         let temp = inner.with_state(|state| {
             let m = state.as_map_state().unwrap();
             m.iter()
-                .filter_map(|(key, v)| Some((key.clone(), v.value.clone()?, v.peer)))
+                .map(|(key, v)| (key.clone(), v.value.clone(), v.peer))
                 .collect::<Vec<_>>()
         });
         for (k, v, peer) in temp {
-            f(&k, map_value_to_value_or_handler(inner, &k, v), peer);
+            let v = v.map(|v| map_value_to_value_or_handler(inner, &k, v));
+            f(&k, v, peer);
         }
     }
 
