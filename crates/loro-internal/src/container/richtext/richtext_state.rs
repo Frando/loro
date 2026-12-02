@@ -2620,7 +2620,7 @@ impl RichtextState {
             let end = at + span.text.len_unicode();
             text.push_str(span.text.as_str());
             if let Some((styles, first)) = &last {
-                if *styles == span.attributes {
+                if styles.same_values(&span.attributes) {
                     marks[*first..].iter_mut().for_each(|m| m.end = end);
                     at = end;
                     continue;

@@ -127,6 +127,15 @@ impl StyleMeta {
         self.map.iter().map(|(key, item)| (key, &item.value))
     }
 
+    /// Whether `self` and `other` give the same non-null values, as [`Self::to_value`] compares.
+    pub(crate) fn same_values(&self, other: &Self) -> bool {
+        let set = |m: &Self| m.map.values().filter(|i| !i.value.is_null()).count();
+        set(self) == set(other)
+            && (self.map.iter())
+                .filter(|(_, i)| !i.value.is_null())
+                .all(|(k, i)| other.map.get(k).is_some_and(|o| o.value == i.value))
+    }
+
     pub(crate) fn to_value(&self) -> LoroValue {
         LoroValue::Map(self.to_map_without_null_value().into())
     }
