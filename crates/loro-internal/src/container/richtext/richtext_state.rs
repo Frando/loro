@@ -2611,10 +2611,22 @@ impl RichtextState {
     pub fn text_and_marks(&self) -> (String, Vec<crate::handler::TextMark>) {
         self.check_cache();
         let mut text = String::new();
-        let mut marks = Vec::new();
+        let mut marks: Vec<crate::handler::TextMark> = Vec::new();
         let mut at = 0;
+        // The styles of the run before and where its marks start: a run of the same styles
+        // extends them, so a mark spans a run of equal styles once, as in the delta.
+        let mut last: Option<(StyleMeta, usize)> = None;
         for span in self.iter() {
             let end = at + span.text.len_unicode();
+            text.push_str(span.text.as_str());
+            if let Some((styles, first)) = &last {
+                if *styles == span.attributes {
+                    marks[*first..].iter_mut().for_each(|m| m.end = end);
+                    at = end;
+                    continue;
+                }
+            }
+            let first = marks.len();
             for (key, value) in span.attributes.values() {
                 if !value.is_null() {
                     marks.push(crate::handler::TextMark {
@@ -2625,7 +2637,7 @@ impl RichtextState {
                     });
                 }
             }
-            text.push_str(span.text.as_str());
+            last = Some((span.attributes, first));
             at = end;
         }
         (text, marks)

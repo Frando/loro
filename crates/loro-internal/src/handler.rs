@@ -1687,7 +1687,7 @@ impl TextHandler {
 
     /// The text and its marks in one read, without a map per run as
     /// [`get_richtext_value`](Self::get_richtext_value) builds. A mark is given once per run
-    /// of equal styles, so touching ranges of one mark are not joined; null values are left out.
+    /// of equal styles, as the delta gives it; null values are left out.
     pub fn text_and_marks(&self) -> (String, Vec<TextMark>) {
         match &self.inner {
             MaybeDetached::Detached(t) => t.lock().value.text_and_marks(),

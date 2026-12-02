@@ -3394,8 +3394,8 @@ impl LoroText {
     }
 
     /// The text and its marks in one read: each mark with its Unicode range, once per run of
-    /// equal styles (touching ranges of one mark are not joined), null values left out. The
-    /// same content as [`to_delta`](Self::to_delta) without a map per run.
+    /// equal styles as in [`to_delta`](Self::to_delta), null values left out; without the
+    /// map per run that `to_delta` builds.
     pub fn text_and_marks(&self) -> (String, Vec<TextMark>) {
         self.handler.text_and_marks()
     }

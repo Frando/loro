@@ -136,6 +136,17 @@ fn text_and_marks_match_the_delta() {
     t.mark(2..8, "link", "x").unwrap();
     t.unmark(6..7, "link").unwrap();
     d.commit();
+    // Typed one character at a time inside the link by another peer, so the run of the link
+    // spans many chunks.
+    let e = doc(2);
+    e.import(&d.export(ExportMode::all_updates()).unwrap())
+        .unwrap();
+    let te = e.get_map("m").ensure_mergeable_text("t").unwrap();
+    for (i, c) in "abc".chars().enumerate() {
+        te.insert(4 + i, &c.to_string()).unwrap();
+        e.commit();
+    }
+    sync(&d, &e);
     let (text, marks) = t.text_and_marks();
     assert_eq!(text, t.to_string());
     let mut want = Vec::new();
@@ -163,7 +174,16 @@ fn text_and_marks_match_the_delta() {
         out.sort_by(|a, b| (&a.0, a.2).cmp(&(&b.0, b.2)));
         out
     };
+    assert_eq!(
+        got.len(),
+        want.len(),
+        "one mark per run of equal styles, as the delta"
+    );
     let got = spread(&mut got);
     assert_eq!(got, spread(&mut want));
-    assert_eq!(got.len(), 3 + 5, "bold on 3 characters, link on 6 less 1");
+    assert_eq!(
+        got.len(),
+        6 + 8,
+        "bold and link each grow by the 3 inserted characters"
+    );
 }
