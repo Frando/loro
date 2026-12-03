@@ -7,7 +7,7 @@ use std::{
     fmt::Display,
     num::NonZeroU64,
     ops::Deref,
-    sync::{atomic::AtomicUsize, Arc, Mutex},
+    sync::{Arc, Mutex},
 };
 
 const INLINE_TAG: u8 = 0b_01;
@@ -214,28 +214,57 @@ impl Borrow<str> for ArcWrapper {
     }
 }
 
-static STRING_SET: LazyLock<Mutex<FxHashSet<ArcWrapper>>> =
-    LazyLock::new(|| Mutex::new(FxHashSet::default()));
+/// The shards of the string set, each under its own lock.
+///
+/// One lock for all strings was the most contended lock of a first sync,
+/// where many threads decode documents at once; a string's shard comes
+/// from its hash.
+const SHARDS: usize = 64;
+
+/// The capacity of a shard above which it first drops unused strings.
+const FIRST_SWEEP: usize = (1 << 16) / SHARDS;
+
+/// One shard of the string set.
+struct Shard {
+    set: FxHashSet<ArcWrapper>,
+    /// The capacity at which the next sweep runs; it doubles with each.
+    sweep_at: usize,
+}
+
+static STRING_SETS: LazyLock<[Mutex<Shard>; SHARDS]> = LazyLock::new(|| {
+    std::array::from_fn(|_| {
+        Mutex::new(Shard {
+            set: FxHashSet::default(),
+            sweep_at: FIRST_SWEEP,
+        })
+    })
+});
+
+/// Returns the shard of `s`.
+fn shard_of(s: &str) -> &'static Mutex<Shard> {
+    use std::hash::{Hash, Hasher};
+    let mut h = rustc_hash::FxHasher::default();
+    s.hash(&mut h);
+    // The high bits: FxHash mixes them best.
+    let i = (h.finish() >> (u64::BITS - SHARDS.trailing_zeros())) as usize;
+    &STRING_SETS[i]
+}
 
 fn get_or_init_internalized_string(s: &str) -> Arc<Box<str>> {
-    static MAX_MET_CACHE_SIZE: AtomicUsize = AtomicUsize::new(1 << 16);
-
-    let mut set = STRING_SET.lock().unwrap();
-    if let Some(v) = set.get(s) {
+    let mut shard = shard_of(s).lock().unwrap();
+    if let Some(v) = shard.set.get(s) {
         v.0.clone()
     } else {
         let ans: Arc<Box<str>> = Arc::new(Box::from(s));
-        set.insert(ArcWrapper(ans.clone()));
-        let max = MAX_MET_CACHE_SIZE.load(std::sync::atomic::Ordering::Relaxed);
-        if set.capacity() >= max {
-            let old = set.len();
-            set.retain(|s| Arc::strong_count(&s.0) > 1);
-            let new = set.len();
+        shard.set.insert(ArcWrapper(ans.clone()));
+        if shard.set.capacity() >= shard.sweep_at {
+            let old = shard.set.len();
+            shard.set.retain(|s| Arc::strong_count(&s.0) > 1);
+            let new = shard.set.len();
             if old - new > new / 2 {
-                set.shrink_to_fit();
+                shard.set.shrink_to_fit();
             }
-
-            MAX_MET_CACHE_SIZE.store(max * 2, std::sync::atomic::Ordering::Relaxed);
+            shard.sweep_at *= 2;
         }
 
         ans
@@ -243,7 +272,8 @@ fn get_or_init_internalized_string(s: &str) -> Arc<Box<str>> {
 }
 
 fn drop_cache(s: Arc<Box<str>>) {
-    let mut set = STRING_SET.lock().unwrap();
+    let mut shard = shard_of(&s).lock().unwrap();
+    let set = &mut shard.set;
     set.remove(&ArcWrapper(s));
     if set.len() < set.capacity() / 2 && set.capacity() > 128 {
         set.shrink_to_fit();
@@ -300,16 +330,13 @@ mod tests {
 
     #[test]
     fn test_long_string_cache_drop() {
-        {
-            let set = STRING_SET.lock().unwrap();
-            assert_eq!(set.len(), 0);
-        }
+        let held = || -> usize { STRING_SETS.iter().map(|s| s.lock().unwrap().set.len()).sum() };
+        assert_eq!(held(), 0);
         {
             let s1 = InternalString::from("hello".repeat(10));
             let s2 = InternalString::from("hello".repeat(10));
             assert!(std::ptr::eq(s1.as_str().as_ptr(), s2.as_str().as_ptr()));
         }
-        let set = STRING_SET.lock().unwrap();
-        assert_eq!(set.len(), 0);
+        assert_eq!(held(), 0);
     }
 }
