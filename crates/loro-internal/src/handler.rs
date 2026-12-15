@@ -899,6 +899,16 @@ impl HandlerTrait for TextHandler {
     }
 }
 
+/// A mark on a range of a text, from [`TextHandler::text_and_marks`]: Unicode positions,
+/// `start` included and `end` not.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TextMark {
+    pub start: usize,
+    pub end: usize,
+    pub key: InternalString,
+    pub value: LoroValue,
+}
+
 impl std::fmt::Debug for TextHandler {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match &self.inner {
@@ -1852,6 +1862,13 @@ impl TextHandler {
 
     pub fn get_richtext_value(&self) -> LoroValue {
         with_richtext_or_cached_str!(self, |s| s.get_richtext_value())
+    }
+
+    /// The text and its marks in one read, without a map per run as
+    /// [`get_richtext_value`](Self::get_richtext_value) builds. A mark is given once per run
+    /// of equal styles, as the delta gives it; null values are left out.
+    pub fn text_and_marks(&self) -> (String, Vec<TextMark>) {
+        with_richtext_or_cached_str!(self, |s| s.text_and_marks())
     }
 
     pub fn is_empty(&self) -> bool {
