@@ -17,8 +17,8 @@ pub use loro_internal::encoding::{ImportBatchDetail, ImportBlobOutcome, ImportSt
 use loro_internal::handler::{HandlerTrait, ValueOrHandler};
 pub use loro_internal::loro::ChangeTravelError;
 pub use loro_internal::pre_commit::{
-    ChangeModifier, FirstCommitFromPeerCallback, FirstCommitFromPeerPayload, PreCommitCallback,
-    PreCommitCallbackPayload,
+    ChangeModifier, CheckedScope, CommitCheck, CommitCheckFn, FirstCommitFromPeerCallback,
+    FirstCommitFromPeerPayload, PreCommitCallback, PreCommitCallbackPayload,
 };
 pub use loro_internal::sync;
 pub use loro_internal::undo::{OnPop, UndoItemMeta, UndoOrRedo};
@@ -1905,6 +1905,69 @@ impl LoroDoc {
         /// dbg!(doc.get_deep_value()); // {}
         /// ```
         pub fn set_hide_empty_root_containers(&self, hide: bool);
+    }
+}
+
+/// Checked commits: a local change becomes a change only if a check passes.
+impl LoroDoc {
+    /// Sets the check that [`Self::commit_checked`], undo and redo run before their
+    /// ops become a change, or removes it with `None`.
+    ///
+    /// A check that returns false refuses the commit: its ops are undone and never
+    /// become a change. A refused undo or redo fails with
+    /// [`LoroError::CommitRefused`] and keeps its item. Plain commits are not checked.
+    pub fn set_commit_check(&self, check: Option<CommitCheckFn>) {
+        self.doc.set_commit_check(check);
+    }
+
+    /// Runs `f` and commits its ops with `origin` if `f` returns `Ok` and the commit
+    /// check passes; otherwise its ops are undone and become no change.
+    ///
+    /// Returns `Ok(None)` when the check refused.
+    ///
+    /// # Errors
+    ///
+    /// The error of `f`, or a [`LoroError`] when no checked commit can run (the doc
+    /// is detached, a checked commit already runs, or `f` committed).
+    pub fn commit_checked<T, E: From<LoroError>>(
+        &self,
+        origin: &str,
+        f: impl FnOnce() -> Result<T, E>,
+    ) -> Result<Option<T>, E> {
+        self.doc.commit_checked(origin, f)
+    }
+
+    /// Opens a checked commit: the ops from here to [`Self::end_checked`] are one change.
+    ///
+    /// The scope API of [`Self::commit_checked`], for a write that is not one closure.
+    ///
+    /// # Errors
+    ///
+    /// A [`LoroError`] when the doc is detached or a checked commit already runs.
+    pub fn begin_checked(&self) -> LoroResult<CheckedScope> {
+        self.doc.begin_checked()
+    }
+
+    /// Returns whether the commit check passes the ops of `scope` so far.
+    ///
+    /// # Errors
+    ///
+    /// A [`LoroError`] when its ops were committed by an implicit commit of this thread.
+    pub fn check_checked(&self, scope: &CheckedScope, origin: &str) -> LoroResult<bool> {
+        self.doc.check_checked(scope, origin)
+    }
+
+    /// Ends `scope`: commits its ops with `origin` if `commit`, or undoes them.
+    ///
+    /// A scope never checked commits unchecked.
+    ///
+    /// # Errors
+    ///
+    /// A [`LoroError`] when its ops were committed (by an implicit commit of this
+    /// thread), or, to commit, when it gained ops since [`Self::check_checked`]:
+    /// nothing is committed then.
+    pub fn end_checked(&self, scope: CheckedScope, origin: &str, commit: bool) -> LoroResult<()> {
+        self.doc.end_checked(scope, origin, commit)
     }
 }
 
