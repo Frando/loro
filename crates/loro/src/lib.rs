@@ -58,7 +58,7 @@ pub use loro_internal::delta::{TreeDeltaItem, TreeDiff, TreeDiffItem, TreeExtern
 pub use loro_internal::encoding::ImportBlobMetadata;
 pub use loro_internal::encoding::{EncodedBlobMode, ExportMode};
 pub use loro_internal::event::{EventTriggerKind, Index};
-pub use loro_internal::handler::TextDelta;
+pub use loro_internal::handler::{TextDelta, TextMark};
 pub use loro_internal::json;
 pub use loro_internal::json::{
     FutureOp as JsonFutureOp, FutureOpWrapper as JsonFutureOpWrapper, JsonChange, JsonOp,
@@ -2069,6 +2069,18 @@ impl LoroList {
             f(ValueOrContainer::from(v));
         })
     }
+
+    /// Iterates over the elements with the id of each element's insert op, the one
+    /// [`get_id_at`](Self::get_id_at) returns.
+    ///
+    /// A detached list has no ids: its elements are not visited.
+    pub fn for_each_with_id<I>(&self, mut f: I)
+    where
+        I: FnMut(ID, ValueOrContainer),
+    {
+        self.handler
+            .for_each_with_id(|id, v| f(id, ValueOrContainer::from(v)))
+    }
 }
 
 /// LoroMap container.
@@ -2226,6 +2238,10 @@ impl LoroMap {
         pub fn values(&self) -> impl Iterator<Item = ValueOrContainer> + '_ => self.handler.values().map(ValueOrContainer::from);
         /// Get the peer id of the last editor on the given entry
         pub fn get_last_editor(&self, key: &str) -> Option<PeerID>;
+        /// Get the [`IdLp`] (lamport and peer) of the last write of `key`, deletes included.
+        ///
+        /// `None` for a key never written, or on a detached map.
+        pub fn get_last_edit_idlp(&self, key: &str) -> Option<IdLp>;
     }
 
     impl_ensure_mergeable! {
@@ -2246,6 +2262,19 @@ impl LoroMap {
         self.handler.for_each(|k, v| {
             f(k, ValueOrContainer::from(v));
         })
+    }
+
+    /// Iterates over the keys ever written with the peer of each key's last edit, the one
+    /// [`get_last_editor`](Self::get_last_editor) returns. A deleted key is visited with `None`,
+    /// so a walk answers the last editor of every key and no key needs another lookup.
+    ///
+    /// A detached map has no editors: its entries are not visited.
+    pub fn for_each_with_editor<I>(&self, mut f: I)
+    where
+        I: FnMut(&str, Option<ValueOrContainer>, PeerID),
+    {
+        self.handler
+            .for_each_with_editor(|k, v, peer| f(k, v.map(ValueOrContainer::from), peer))
     }
 }
 
@@ -2483,6 +2512,10 @@ impl LoroText {
         /// );
         /// ```
         pub fn get_richtext_value(&self) -> LoroValue;
+        /// The text and its marks in one read: each mark with its Unicode range, once per run of
+        /// equal styles as in [`to_delta`](Self::to_delta), null values left out; without the
+        /// map per run that `to_delta` builds.
+        pub fn text_and_marks(&self) -> (String, Vec<TextMark>);
         /// Get the text content of the text container.
         #[allow(clippy::inherent_to_string)]
         pub fn to_string(&self) -> String;

@@ -45,6 +45,18 @@ impl DocState {
         self.get_logical_child_index(parent_idx, child_id).is_some()
     }
 
+    /// Returns true if `id`'s registered parent holds no child ref for it.
+    pub(super) fn lacks_mergeable_ref(&mut self, id: &ContainerID) -> bool {
+        let Some((parent_id, key, kind)) = id.parse_mergeable() else {
+            return false;
+        };
+        let Some(parent_idx) = self.arena.id_to_idx(&parent_id) else {
+            return false;
+        };
+        self.resolve_mergeable_child_index(parent_idx, &parent_id, &key, kind)
+            .is_none()
+    }
+
     fn resolve_mergeable_child_index(
         &mut self,
         parent_idx: ContainerIdx,

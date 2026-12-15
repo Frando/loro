@@ -899,6 +899,16 @@ impl HandlerTrait for TextHandler {
     }
 }
 
+/// A mark on a range of a text, from [`TextHandler::text_and_marks`]: Unicode positions,
+/// `start` included and `end` not.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TextMark {
+    pub start: usize,
+    pub end: usize,
+    pub key: InternalString,
+    pub value: LoroValue,
+}
+
 impl std::fmt::Debug for TextHandler {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match &self.inner {
@@ -1852,6 +1862,13 @@ impl TextHandler {
 
     pub fn get_richtext_value(&self) -> LoroValue {
         with_richtext_or_cached_str!(self, |s| s.get_richtext_value())
+    }
+
+    /// The text and its marks in one read, without a map per run as
+    /// [`get_richtext_value`](Self::get_richtext_value) builds. A mark is given once per run
+    /// of equal styles, as the delta gives it; null values are left out.
+    pub fn text_and_marks(&self) -> (String, Vec<TextMark>) {
+        with_richtext_or_cached_str!(self, |s| s.text_and_marks())
     }
 
     pub fn is_empty(&self) -> bool {
@@ -3228,6 +3245,28 @@ impl ListHandler {
                 .map(|x| x.id())
         })
     }
+
+    /// Iterates over the elements with the id of each element's insert op.
+    ///
+    /// A detached list has no ids: its elements are not visited.
+    pub fn for_each_with_id<I>(&self, mut f: I)
+    where
+        I: FnMut(ID, ValueOrHandler),
+    {
+        let MaybeDetached::Attached(inner) = &self.inner else {
+            return;
+        };
+        let temp = inner.with_state(|state| {
+            let l = state.as_list_state().unwrap();
+            l.iter_with_id()
+                .map(|e| (e.id.id(), e.v.clone()))
+                .collect::<Vec<_>>()
+        });
+        let mut shared = None;
+        for (id, v) in temp {
+            f(id, value_to_shared_handler(inner, &mut shared, v));
+        }
+    }
 }
 
 impl MovableListHandler {
@@ -3786,6 +3825,33 @@ impl MapHandler {
         }
     }
 
+    /// Iterates over the entries with the peer of each entry's last edit, deleted keys
+    /// included: their value is `None`.
+    ///
+    /// A detached map has no editors: its entries are not visited.
+    pub fn for_each_with_editor<I>(&self, mut f: I)
+    where
+        I: FnMut(&str, Option<ValueOrHandler>, PeerID),
+    {
+        let MaybeDetached::Attached(inner) = &self.inner else {
+            return;
+        };
+        let temp = inner.with_state(|state| {
+            let m = state.as_map_state().unwrap();
+            m.iter()
+                .map(|(key, v)| (key.clone(), v.value.clone(), v.peer))
+                .collect::<Vec<_>>()
+        });
+        let mut shared = None;
+        for (k, v, peer) in temp {
+            let v = v.map(|v| {
+                let v = translate_map_value(&inner.id, &k, &v);
+                value_to_shared_handler(inner, &mut shared, v)
+            });
+            f(&k, v, peer);
+        }
+    }
+
     /// Snapshot map values for JSONPath without allocating owned key strings.
     /// Keep key-bound marker translation and release the state lock before callbacks.
     #[cfg(feature = "jsonpath")]
@@ -4065,6 +4131,16 @@ impl MapHandler {
         self.inner.with_attached_state(None, |state| {
             state.as_map_state().unwrap().get_last_edit_peer(key)
         })
+    }
+
+    /// The idlp of the last write of `key`, deletes included; `None` when detached.
+    pub fn get_last_edit_idlp(&self, key: &str) -> Option<IdLp> {
+        match &self.inner {
+            MaybeDetached::Detached(_) => None,
+            MaybeDetached::Attached(a) => {
+                a.with_state(|state| state.as_map_state().unwrap().get_last_edit_idlp(key))
+            }
+        }
     }
 }
 

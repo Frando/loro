@@ -92,6 +92,11 @@ impl StyleMeta {
         LoroValue::Map(self.to_map_without_null_value().into())
     }
 
+    /// The styles with their values, null ones included.
+    pub(crate) fn values(&self) -> impl Iterator<Item = (&InternalString, &LoroValue)> {
+        self.map.iter().map(|(key, item)| (key, &item.value))
+    }
+
     /// Whether `self` and `other` produce the same effective attribute map
     /// (ignoring `Null` entries, lamports, and peers) without allocating.
     pub(crate) fn same_effective_values(&self, other: &Self) -> bool {
