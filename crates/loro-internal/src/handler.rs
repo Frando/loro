@@ -1754,6 +1754,22 @@ pub enum ValueOrHandler {
     Handler(Handler),
 }
 
+// A handler reaches `ValueOrHandler` again through its document and detached
+// state, and the auto-trait proof of that cycle overflows the default
+// recursion limit of crates that check `Send` on a type holding a document.
+// These impls end the chain here. They are sound because both variants are
+// `Send` and `Sync`, which `_value_or_handler_variants_are_send_and_sync`
+// checks.
+unsafe impl Send for ValueOrHandler {}
+unsafe impl Sync for ValueOrHandler {}
+
+#[allow(dead_code)]
+fn _value_or_handler_variants_are_send_and_sync() {
+    fn check<T: Send + Sync>() {}
+    check::<LoroValue>();
+    check::<Handler>();
+}
+
 impl ValueOrHandler {
     pub(crate) fn from_value(value: LoroValue, doc: &Arc<LoroDocInner>) -> Self {
         if let LoroValue::Container(c) = value {
