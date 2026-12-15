@@ -8,7 +8,7 @@
 //! `context/import-peer-id-reuse.md`.
 
 use loro_common::{
-    Counter, HasCounterSpan, HasIdSpan, LoroError, LoroResult, LoroValue, PeerID, ID,
+    Counter, HasCounterSpan, HasIdSpan, Lamport, LoroError, LoroResult, LoroValue, PeerID, ID,
 };
 use loro_common::{FxHashMap, FxHashSet};
 use rle::{HasLength, Sliceable};
@@ -17,6 +17,7 @@ use super::pending_changes::ClaimedSpans;
 use crate::{
     arena::SharedArena,
     change::Change,
+    change::Timestamp,
     container::list::list_op::InnerListOp,
     dag::Dag,
     op::{InnerContent, Op},
@@ -26,6 +27,11 @@ use crate::{
 
 #[cfg(feature = "counter")]
 use crate::op::FutureInnerContent;
+
+/// The largest absolute timestamp of an imported change: 2^62 - 1, so that the
+/// difference of any two timestamps fits an `i64`. Clock timestamps are far
+/// below it.
+pub(crate) const MAX_ABS_TIMESTAMP: Timestamp = (1 << 62) - 1;
 
 /// How to compare imported op values with known history.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -157,6 +163,9 @@ impl OpLog {
             }
             if change.ctr_end() > known_end {
                 self.check_parked_part_of_change(change, known_end, values, imported_arena)?;
+                if change.id.counter < known_end {
+                    Self::check_slice_lamport(change, known_end)?;
+                }
             }
         }
         self.check_changes_agree_with_each_other(&changes, values, imported_arena)?;
@@ -172,10 +181,69 @@ impl OpLog {
                 false
             }
         });
+        Self::check_timestamps(&changes)?;
+        self.check_lamports_fit(&changes)?;
         Self::check_own_peer_deps(&changes)?;
         self.check_changes_do_not_skip_counters(&changes)?;
         self.check_changes_include_predecessors(&changes)?;
         Ok(changes)
+    }
+
+    /// Slicing off the known atoms of `change`, up to `known_end`, adds their count to
+    /// its lamport, which must fit a [`Lamport`]. A crafted change at the top of the
+    /// lamport range overflowed there: a panic in debug builds under the document's
+    /// locks, a wrapped lamport in release.
+    fn check_slice_lamport(change: &Change, known_end: Counter) -> LoroResult<()> {
+        let fits = Lamport::try_from(known_end - change.id.counter)
+            .ok()
+            .and_then(|offset| change.lamport.checked_add(offset))
+            .is_some();
+        if fits {
+            Ok(())
+        } else {
+            Err(LoroError::DecodeError(
+                format!("Invalid change {}: lamport overflow", change.id).into_boxed_str(),
+            ))
+        }
+    }
+
+    /// The lamports that the changes can get fit a [`Lamport`]. A change's lamport
+    /// is one more than its largest dep's, so after this import no lamport exceeds
+    /// the largest lamport held plus every imported and parked atom. Chained
+    /// crafted changes of up to 2^30 atoms each (a delete) got lamports past
+    /// `u32::MAX`, which overflowed the lamport arithmetic of the DAG.
+    fn check_lamports_fit(&self, changes: &[Change]) -> LoroResult<()> {
+        let held = self.dag.frontiers_to_next_lamport(self.dag.frontiers()) as u64;
+        let imported: u64 = changes.iter().map(|c| c.atom_len() as u64).sum();
+        if held + imported + self.pending_changes.atom_count() > Lamport::MAX as u64 {
+            return Err(LoroError::DecodeError(
+                "Invalid changes: their lamports would overflow"
+                    .to_string()
+                    .into_boxed_str(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// The timestamp of every change is within [`MAX_ABS_TIMESTAMP`] of 0, so
+    /// that the difference of two timestamps fits an `i64`. The change store
+    /// subtracts timestamps when it merges two changes and when it
+    /// delta-encodes a block on export; far-apart timestamps of crafted
+    /// changes overflowed there.
+    fn check_timestamps(changes: &[Change]) -> LoroResult<()> {
+        if let Some(change) = changes
+            .iter()
+            .find(|c| !(-MAX_ABS_TIMESTAMP..=MAX_ABS_TIMESTAMP).contains(&c.timestamp))
+        {
+            return Err(LoroError::DecodeError(
+                format!(
+                    "Invalid change {}: timestamp {} is out of range",
+                    change.id, change.timestamp
+                )
+                .into_boxed_str(),
+            ));
+        }
+        Ok(())
     }
 
     /// A change of peer `p` at counter `c` can depend on its own peer only through

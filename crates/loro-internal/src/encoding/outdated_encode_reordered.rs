@@ -298,6 +298,10 @@ fn decode_delete_seq(
     let del_start = del_iter
         .next()
         .ok_or(LoroError::DecodeDataCorruptionError)??;
+    // A delete of nothing is corrupt input.
+    if del_start.len == 0 {
+        return Err(LoroError::DecodeDataCorruptionError);
+    }
     let peer = *arenas
         .peers()
         .get(del_start.peer_idx)
@@ -531,6 +535,47 @@ mod test {
     };
 
     use super::*;
+
+    struct PeersOnly(Vec<loro_common::PeerID>);
+
+    impl ValueDecodedArenasTrait for PeersOnly {
+        fn keys(&self) -> &[loro_common::InternalString] {
+            &[]
+        }
+
+        fn peers(&self) -> &[loro_common::PeerID] {
+            &self.0
+        }
+    }
+
+    /// A delete of zero elements failed a debug assert; it is corrupt input
+    /// for text, list and movable list containers.
+    #[test]
+    fn an_empty_delete_is_a_decode_error() {
+        for container_type in [
+            ContainerType::Text,
+            ContainerType::List,
+            ContainerType::MovableList,
+        ] {
+            let cid = ContainerID::new_root("c", container_type);
+            let mut dels = std::iter::once(Ok(EncodedDeleteStartId {
+                peer_idx: 0,
+                counter: 0,
+                len: 0,
+            }));
+            let result = decode_op(
+                &cid,
+                Value::DeleteSeq,
+                &mut dels,
+                &mut DecodedBlockBuffers::new(0),
+                &PeersOnly(vec![1]),
+                &[],
+                0,
+                ID::new(1, 0),
+            );
+            assert!(matches!(result, Err(LoroError::DecodeDataCorruptionError)));
+        }
+    }
 
     fn test_loro_value_read_write(v: impl Into<LoroValue>, container_id: Option<ContainerID>) {
         let v = v.into();
