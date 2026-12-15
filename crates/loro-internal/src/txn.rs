@@ -459,8 +459,8 @@ struct RollbackScope {
     id: u64,
     thread: usize,
     ignore_thread: bool,
-    /// Another thread applied an op in this txn while the batch ran.
-    foreign_ops: bool,
+    /// The txn's next counter when the scope's ops were last checked.
+    checked: Option<Counter>,
     /// The txn's next counter and lamport when the batch began.
     counter: Counter,
     lamport: Lamport,
@@ -476,6 +476,11 @@ struct RollbackScope {
 fn current_thread_mark() -> usize {
     thread_local!(static MARK: u8 = const { 0 });
     MARK.with(|m| m as *const u8 as usize)
+}
+
+/// The error of a write of another thread while a rollback scope runs.
+pub(crate) fn foreign_scope_error() -> LoroError {
+    LoroError::TransactionError("another thread's checked commit runs in this doc".into())
 }
 
 /// What [`Transaction::roll_back_scope`] took out of a txn.
@@ -1258,7 +1263,7 @@ impl Transaction {
             id,
             thread: current_thread_mark(),
             ignore_thread,
-            foreign_ops: false,
+            checked: None,
             counter: self.next_counter,
             lamport: self.next_lamport,
             is_peer_first_appearance: self.is_peer_first_appearance,
@@ -1272,6 +1277,61 @@ impl Transaction {
             .any(|s| Some(s.id) != self.budget_base_scope)
     }
 
+    /// The rollback scopes that track their thread: all but the memory
+    /// budget's, which spans a whole import or commit of any thread.
+    fn thread_scopes(&self) -> impl Iterator<Item = &RollbackScope> {
+        self.rollback_scopes.iter().filter(|s| !s.ignore_thread)
+    }
+
+    /// The id of the innermost rollback scope that runs in this txn.
+    pub(crate) fn rollback_scope_id(&self) -> Option<u64> {
+        self.thread_scopes().last().map(|s| s.id)
+    }
+
+    /// Whether a rollback scope that this thread opened runs in this txn.
+    pub(crate) fn has_own_rollback_scope(&self) -> bool {
+        self.thread_scopes()
+            .any(|s| s.thread == current_thread_mark())
+    }
+
+    /// Whether a rollback scope that another thread opened runs in this txn.
+    pub(crate) fn has_foreign_rollback_scope(&self) -> bool {
+        self.thread_scopes()
+            .any(|s| s.thread != current_thread_mark())
+    }
+
+    /// Runs `check` over the ops of the intact rollback scope `id`.
+    pub(crate) fn check_scope(
+        &self,
+        id: u64,
+        origin: &str,
+        check: &crate::pre_commit::CommitCheckFn,
+    ) -> bool {
+        assert!(self.rollback_scope_is_intact(id));
+        let scope = self.rollback_scopes.last().unwrap();
+        if scope.counter == self.next_counter {
+            return true;
+        }
+        let deps = if scope.counter == self.start_counter {
+            self.frontiers.clone()
+        } else {
+            Frontiers::from_id(ID::new(self.peer, scope.counter - 1))
+        };
+        check(&crate::pre_commit::CommitCheck {
+            origin,
+            change: crate::op_view::ChangeView {
+                id: ID::new(self.peer, scope.counter),
+                deps: &deps,
+                message: self.msg.as_deref(),
+                lamport: scope.lamport,
+                timestamp: self.latest_timestamp,
+            },
+            ops: &self.local_ops,
+            range: scope.counter..self.next_counter,
+            arena: &self.arena,
+        })
+    }
+
     pub(crate) fn end_rollback_scope(&mut self, id: u64) {
         if self.rollback_scopes.last().is_some_and(|s| s.id == id) {
             self.rollback_scopes.pop();
@@ -1281,12 +1341,26 @@ impl Transaction {
         }
     }
 
-    /// Whether `id` is currently the innermost txn scope and every op in it came
-    /// from the thread that began it (unless `ignore_thread` is set).
+    /// Whether `id` is currently the innermost txn scope. Ops of other threads
+    /// never join a scope that does not ignore the thread ([`Self::apply_local_op`]
+    /// refuses them).
     pub(crate) fn rollback_scope_is_intact(&self, id: u64) -> bool {
-        self.rollback_scopes
-            .last()
-            .is_some_and(|s| s.id == id && !s.foreign_ops)
+        self.rollback_scopes.last().is_some_and(|s| s.id == id)
+    }
+
+    /// Records that the ops of scope `id` were checked up to here.
+    pub(crate) fn mark_scope_checked(&mut self, id: u64) {
+        let next = self.next_counter;
+        if let Some(scope) = self.rollback_scopes.iter_mut().find(|s| s.id == id) {
+            scope.checked = Some(next);
+        }
+    }
+
+    /// Whether scope `id` gained no op since its last check (true if never checked).
+    pub(crate) fn scope_unchanged_since_check(&self, id: u64) -> bool {
+        (self.rollback_scopes.iter())
+            .find(|s| s.id == id)
+            .is_some_and(|s| s.checked.is_none_or(|c| c == self.next_counter))
     }
 
     /// Take the ops of scope `id` (which must be intact) out of the txn: it
@@ -1422,10 +1496,10 @@ impl Transaction {
             return Err(LoroError::UnmatchedContext { expected, found });
         }
 
-        for scope in &mut self.rollback_scopes {
-            if !scope.ignore_thread && scope.thread != current_thread_mark() {
-                scope.foreign_ops = true;
-            }
+        // No op of another thread joins a rollback scope: it would be committed
+        // with the scope's ops, unchecked, or rolled back with them.
+        if self.has_foreign_rollback_scope() {
+            return Err(foreign_scope_error());
         }
         if self.local_ops.is_empty() && self.budget_base_scope.is_some() {
             self.budget_scope_linear_bytes = crate::memory::wasm_linear_memory_bytes();

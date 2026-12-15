@@ -17,8 +17,8 @@ pub use loro_internal::encoding::{ImportBatchDetail, ImportBlobOutcome, ImportSt
 use loro_internal::handler::{HandlerTrait, ValueOrHandler};
 pub use loro_internal::loro::ChangeTravelError;
 pub use loro_internal::pre_commit::{
-    ChangeModifier, FirstCommitFromPeerCallback, FirstCommitFromPeerPayload, PreCommitCallback,
-    PreCommitCallbackPayload,
+    ChangeModifier, CheckedScope, CommitCheck, CommitCheckFn, FirstCommitFromPeerCallback,
+    FirstCommitFromPeerPayload, PreCommitCallback, PreCommitCallbackPayload,
 };
 pub use loro_internal::sync;
 pub use loro_internal::undo::{OnPop, UndoItemMeta, UndoOrRedo};
@@ -70,6 +70,7 @@ pub use loro_internal::kv_store::FileKvStore;
 pub use loro_internal::kv_store::{KvStore, MemKvStore};
 pub use loro_internal::loro::CommitOptions;
 pub use loro_internal::loro::DocAnalysis;
+pub use loro_internal::op_view;
 pub use loro_internal::oplog::FrontiersNotIncluded;
 pub use loro_internal::undo;
 pub use loro_internal::version::{Frontiers, VersionRange, VersionVector, VersionVectorDiff};
@@ -1000,6 +1001,38 @@ impl LoroDoc {
         /// assert_eq!(changes.len(), 1);
         /// ```
         pub fn export_json_in_id_span(&self, id_span: IdSpan) -> Vec<JsonChange>;
+        /// Calls `f` for every committed op that overlaps `id_span`, in counter
+        /// order, with borrowed views of the op and of its change.
+        ///
+        /// This reads the same changes and ops as [`Self::export_json_in_id_span`]
+        /// without building JSON: texts, keys and values are borrowed. Ops and
+        /// changes are given whole, so the first and the last may start before
+        /// or end after `id_span`; `OpView::counter` and `OpView::len` give the
+        /// op's counter range. Uncommitted ops are not visited (call
+        /// [`Self::commit`] first). The oplog stays locked while `f` runs, so
+        /// `f` must not call back into the document.
+        ///
+        /// Returns the counter after the last op visited, see
+        /// [`loro_internal::OpLog::visit_ops_in_span`].
+        ///
+        /// # Example
+        /// ```
+        /// use loro::{LoroDoc, IdSpan};
+        /// use loro::op_view::OpContentView;
+        ///
+        /// let doc = LoroDoc::new();
+        /// doc.set_peer_id(1).unwrap();
+        /// doc.get_text("text").insert(0, "Hello").unwrap();
+        /// doc.commit();
+        /// let mut texts = Vec::new();
+        /// doc.visit_ops_in_id_span(IdSpan::new(1, 0, 5), &mut |_change, op| {
+        ///     if let OpContentView::TextInsert { text, .. } = op.content {
+        ///         texts.push(text.to_string());
+        ///     }
+        /// });
+        /// assert_eq!(texts, ["Hello"]);
+        /// ```
+        pub fn visit_ops_in_id_span(&self, id_span: IdSpan, f: &mut dyn FnMut(&op_view::ChangeView<'_>, &op_view::OpView<'_>)) -> Counter => self.doc.oplog().lock().visit_ops_in_span(id_span, f);
         /// Convert `Frontiers` into `VersionVector`
         ///
         /// Returns `None` if the frontiers are not included by this doc's OpLog.
@@ -1872,6 +1905,69 @@ impl LoroDoc {
         /// dbg!(doc.get_deep_value()); // {}
         /// ```
         pub fn set_hide_empty_root_containers(&self, hide: bool);
+    }
+}
+
+/// Checked commits: a local change becomes a change only if a check passes.
+impl LoroDoc {
+    /// Sets the check that [`Self::commit_checked`], undo and redo run before their
+    /// ops become a change, or removes it with `None`.
+    ///
+    /// A check that returns false refuses the commit: its ops are undone and never
+    /// become a change. A refused undo or redo fails with
+    /// [`LoroError::CommitRefused`] and keeps its item. Plain commits are not checked.
+    pub fn set_commit_check(&self, check: Option<CommitCheckFn>) {
+        self.doc.set_commit_check(check);
+    }
+
+    /// Runs `f` and commits its ops with `origin` if `f` returns `Ok` and the commit
+    /// check passes; otherwise its ops are undone and become no change.
+    ///
+    /// Returns `Ok(None)` when the check refused.
+    ///
+    /// # Errors
+    ///
+    /// The error of `f`, or a [`LoroError`] when no checked commit can run (the doc
+    /// is detached, a checked commit already runs, or `f` committed).
+    pub fn commit_checked<T, E: From<LoroError>>(
+        &self,
+        origin: &str,
+        f: impl FnOnce() -> Result<T, E>,
+    ) -> Result<Option<T>, E> {
+        self.doc.commit_checked(origin, f)
+    }
+
+    /// Opens a checked commit: the ops from here to [`Self::end_checked`] are one change.
+    ///
+    /// The scope API of [`Self::commit_checked`], for a write that is not one closure.
+    ///
+    /// # Errors
+    ///
+    /// A [`LoroError`] when the doc is detached or a checked commit already runs.
+    pub fn begin_checked(&self) -> LoroResult<CheckedScope> {
+        self.doc.begin_checked()
+    }
+
+    /// Returns whether the commit check passes the ops of `scope` so far.
+    ///
+    /// # Errors
+    ///
+    /// A [`LoroError`] when its ops were committed by an implicit commit of this thread.
+    pub fn check_checked(&self, scope: &CheckedScope, origin: &str) -> LoroResult<bool> {
+        self.doc.check_checked(scope, origin)
+    }
+
+    /// Ends `scope`: commits its ops with `origin` if `commit`, or undoes them.
+    ///
+    /// A scope never checked commits unchecked.
+    ///
+    /// # Errors
+    ///
+    /// A [`LoroError`] when its ops were committed (by an implicit commit of this
+    /// thread), or, to commit, when it gained ops since [`Self::check_checked`]:
+    /// nothing is committed then.
+    pub fn end_checked(&self, scope: CheckedScope, origin: &str, commit: bool) -> LoroResult<()> {
+        self.doc.end_checked(scope, origin, commit)
     }
 }
 

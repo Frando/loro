@@ -204,6 +204,32 @@ impl LoroDoc {
         F: FnOnce() -> R,
     {
         let (options, guard) = self.implicit_commit_then_stop();
+        self.run_stopped(options, guard, f)
+    }
+
+    /// Fails while a rollback scope of this thread runs: an implicit commit would
+    /// commit its ops unchecked. No race: only this thread opens such a scope.
+    pub(crate) fn refuse_in_own_scope(&self) -> LoroResult<()> {
+        if self.in_own_scope() {
+            return Err(own_scope_commit());
+        }
+        Ok(())
+    }
+
+    fn in_own_scope(&self) -> bool {
+        (self.txn.lock().as_ref()).is_some_and(|t| t.has_own_rollback_scope())
+    }
+
+    /// Runs `f` under the guard of a stopped transaction, then renews it.
+    fn run_stopped<F, R>(
+        &self,
+        options: Option<CommitOptions>,
+        guard: LoroMutexGuard<'_, Option<Transaction>>,
+        f: F,
+    ) -> R
+    where
+        F: FnOnce() -> R,
+    {
         // `f` may call user code, e.g. subscribers of an import's events. If it
         // panics, release the txn lock first, so the panic does not poison it.
         // A panic inside Loro may have poisoned another lock, which makes the
@@ -263,6 +289,7 @@ impl LoroDoc {
                 local_update_subs: SubscriberSetWithQueue::new(),
                 peer_id_change_subs: SubscriberSetWithQueue::new(),
                 pre_commit_subs: SubscriberSetWithQueue::new(),
+                commit_check: crate::sync::Mutex::new(None),
                 first_commit_from_peer_subs: SubscriberSetWithQueue::new(),
                 undo_managers: crate::sync::Mutex::new(Vec::new()),
                 active_undo_managers: std::sync::atomic::AtomicUsize::new(0),
@@ -486,10 +513,34 @@ impl LoroDoc {
     /// raised after the txn lock is released, so the lock is not poisoned.
     #[instrument(skip_all)]
     fn commit_internal(&self, config: CommitOptions, preserve_on_empty: bool) -> CommitResult<'_> {
+        self.commit_ending_scope(config, preserve_on_empty, None)
+            .expect("a commit that ends no scope and enforces no budget does not fail")
+    }
+
+    /// [`Self::commit_internal`], which with `end_scope` first ends that rollback
+    /// scope under the same transaction guard as the commit, so no other thread
+    /// commits or writes between the end and the commit.
+    ///
+    /// # Errors
+    ///
+    /// When `end_scope` is no longer intact or gained ops since its last check:
+    /// nothing is committed then.
+    fn commit_ending_scope(
+        &self,
+        config: CommitOptions,
+        preserve_on_empty: bool,
+        end_scope: Option<u64>,
+    ) -> LoroResult<CommitResult<'_>> {
         let mut panic = DeferredPanic::default();
-        let ans = self
-            .commit_internal_inner(config, preserve_on_empty, &mut panic, false)
-            .expect("infallible commit does not enforce hard admission");
+        let ans = self.commit_internal_inner(
+            config,
+            preserve_on_empty,
+            &mut panic,
+            CommitScope {
+                end_scope,
+                ..Default::default()
+            },
+        );
         if !panic.has_panic() {
             return ans;
         }
@@ -498,26 +549,107 @@ impl LoroDoc {
         unreachable!("resume raises the deferred panic")
     }
 
+    /// The implicit commit of an update export: under one guard, it commits
+    /// unless a rollback scope runs, of any thread. Returns `None` when it did
+    /// not commit (then the export reads the committed ops only), so an update
+    /// export never waits for a scope.
+    #[allow(clippy::type_complexity)]
+    fn commit_unless_scope(
+        &self,
+    ) -> Option<(
+        Option<CommitOptions>,
+        LoroMutexGuard<'_, Option<Transaction>>,
+    )> {
+        let mut panic = DeferredPanic::default();
+        let config = CommitOptions::new().immediate_renew(false);
+        let ans = self.commit_internal_inner(
+            config,
+            true,
+            &mut panic,
+            CommitScope {
+                unless_scope: true,
+                ..Default::default()
+            },
+        );
+        if panic.has_panic() {
+            drop(ans);
+            panic.resume();
+            unreachable!("resume raises the deferred panic")
+        }
+        let (options, guard) = ans.expect("a commit that ends no scope does not fail");
+        guard.map(|g| (options, g))
+    }
+
+    /// With `scope.unless_scope`, returns `(None, None)` without committing
+    /// while a rollback scope runs (see [`Self::commit_unless_scope`]).
     fn commit_internal_inner(
         &self,
         config: CommitOptions,
         preserve_on_empty: bool,
         panic: &mut DeferredPanic,
-        enforce_budget: bool,
+        scope: CommitScope,
     ) -> LoroResult<CommitResult<'_>> {
+        let CommitScope {
+            mut end_scope,
+            unless_scope,
+            enforce_budget,
+        } = scope;
         if !self.auto_commit.load(Acquire) {
             let txn_guard = self.txn.lock();
+            if end_scope.is_some() {
+                return Err(broken_scope());
+            }
             // if not auto_commit, nothing should happen
             // because the global txn is not used
             return Ok((None, Some(txn_guard)));
         }
 
+        let mut since = None;
         loop {
             if let Some(txn_guard) = self.before_commit() {
+                if end_scope.is_some() {
+                    return Err(broken_scope());
+                }
                 return Ok((None, Some(txn_guard)));
             }
 
             let mut txn_guard = self.txn.lock();
+            if unless_scope && txn_guard.as_ref().is_some_and(|t| t.has_rollback_scope()) {
+                return Ok((None, None));
+            }
+            // The commit that ends a scope never waits: the scope is its own.
+            let wait = end_scope
+                .is_none()
+                .then(|| scope_wait(&txn_guard, &mut since));
+            if let Some(pause) = wait.flatten() {
+                drop(txn_guard);
+                std::thread::sleep(pause);
+                continue;
+            }
+            if let Some(id) = end_scope.take() {
+                let Some(txn) = txn_guard.as_mut() else {
+                    return Err(broken_scope());
+                };
+                if !txn.rollback_scope_is_intact(id) || !txn.scope_unchanged_since_check(id) {
+                    return Err(broken_scope());
+                }
+                txn.end_rollback_scope(id);
+                self.state.lock().end_local_rollback(id);
+            }
+            // A scope still runs here only if it is this thread's (another thread's
+            // was waited for). Committing would commit its ops unchecked, so a commit
+            // inside it is refused: an explicit one leaves the ops pending; an
+            // implicit one that cannot return an error (`fork`, `get_cursor_pos`,
+            // ...) panics. Import, export and checkout return an error before this.
+            if let Some(id) = txn_guard.as_ref().and_then(|t| t.rollback_scope_id()) {
+                if preserve_on_empty {
+                    // Not under the guard: the panic must not poison the lock.
+                    drop(txn_guard);
+                    panic!("an implicit commit inside checked commit {id} of this thread");
+                }
+                warn!("a commit inside checked commit {id} of this thread; the ops stay pending");
+                return Ok((None, (!config.immediate_renew).then_some(txn_guard)));
+            }
             if enforce_budget {
                 if let Some(txn) = txn_guard.as_mut() {
                     self.admit_transaction_commit(txn)?;
@@ -612,7 +744,15 @@ impl LoroDoc {
         self.touch_access_tick();
         let mut panic = DeferredPanic::default();
         let result = self
-            .commit_internal_inner(options, false, &mut panic, true)
+            .commit_internal_inner(
+                options,
+                false,
+                &mut panic,
+                CommitScope {
+                    enforce_budget: true,
+                    ..Default::default()
+                },
+            )
             .map(|_| ());
         // Mapping drops any transaction guard before resuming user panics.
         panic.resume();
@@ -1058,7 +1198,8 @@ impl LoroDoc {
         if self.txn.is_held_by_current_thread() {
             return Err(LoroError::ImportWhenInTxn);
         }
-        Ok(())
+        // An import commits the pending ops first.
+        self.refuse_in_own_scope()
     }
 
     /// An open transaction has ops in the version vector that the change store does
@@ -1864,6 +2005,7 @@ impl LoroDoc {
         if !self.can_edit() {
             return Err(LoroError::EditWhenDetached);
         }
+        self.refuse_in_own_scope()?;
         let mut barrier = TxnBarrierGuard::enter(self);
         // Undo checks out earlier versions, which `checkout` refuses while a manual
         // transaction is open. Say so before anything changes.
@@ -2104,8 +2246,23 @@ impl LoroDoc {
                 Ok(())
             }
         });
-        if let Some(scope) = undo_scope {
-            self.finish_undo_rollback(scope, applied.is_ok());
+        // The commit check sees the undo's ops while they can still be rolled back.
+        // A broken scope (`None`) is refused too: its ops were committed or mixed.
+        let applied = applied.and_then(|()| match undo_scope {
+            Some(scope) if rejected.is_none() => match self.check_scope(scope, "undo") {
+                Some(true) => Ok(()),
+                Some(false) => Err(LoroError::CommitRefused),
+                None => Err(broken_scope()),
+            },
+            _ => Ok(()),
+        });
+        // On success the scope stays open: `CommitWhenDrop` ends it with its commit.
+        match (undo_scope, &applied) {
+            (Some(scope), Err(e)) if *e == broken_scope() => {
+                let _ = self.rollback_apply_diff_scope(scope);
+            }
+            (Some(scope), Err(_)) => self.finish_undo_rollback(scope, false),
+            _ => {}
         }
 
         if let Some(options) = options {
@@ -2152,6 +2309,7 @@ impl LoroDoc {
         Ok(CommitWhenDrop {
             doc: self,
             default_options: CommitOptions::new().origin("undo"),
+            scope: undo_scope,
         })
     }
 
@@ -2302,6 +2460,7 @@ impl LoroDoc {
         // Check whether a and b are valid before checkout so this returns a normal error
         // instead of panicking on shallow docs.
         validate_frontiers_in_retained_history(&self.oplog.lock(), &[a, b], true)?;
+        self.refuse_in_own_scope()?;
 
         let barrier = TxnBarrierGuard::enter(self);
         // A checkout is refused while a manual transaction is open. Say so
@@ -2486,12 +2645,15 @@ impl LoroDoc {
     /// to run it in (the batch then fails before it applies anything) or another thread's
     /// batch runs in it.
     fn begin_apply_diff_scope(&self) -> Option<u64> {
-        let mut guard = self.txn.lock();
+        // Another thread's scope: wait for it. If it still runs, the batch's ops
+        // are refused (`Transaction::apply_local_op`) and nothing is applied.
+        let (mut guard, _) = wait_for_foreign_scope(&self.txn);
         if guard.is_none() && !cfg!(target_arch = "wasm32") && self.can_edit() {
-            // Like the handlers' `with_txn`, which the batch's first op would call
-            drop(guard);
-            self.start_auto_commit();
-            guard = self.txn.lock();
+            // Like the handlers' `with_txn`, which the batch's first op would call.
+            // Under the same guard: an export of another thread between a
+            // release and a relock would take the new transaction again.
+            self.auto_commit.store(true, Release);
+            *guard = self.auto_commit_txn(None);
         }
         self.begin_apply_diff_scope_with_txn(guard.as_mut()?)
     }
@@ -2519,6 +2681,184 @@ impl LoroDoc {
         }
         self.state.lock().end_local_rollback(scope);
     }
+
+    /// Sets the check that [`Self::commit_checked`], undo and redo run before their ops
+    /// become a change, or removes it with `None`.
+    ///
+    /// Other commits (plain edits, an implicit commit by an import or export) are not
+    /// checked: a caller that must check every local change writes through
+    /// [`Self::commit_checked`] only.
+    pub fn set_commit_check(&self, check: Option<crate::pre_commit::CommitCheckFn>) {
+        *self.commit_check.lock() = check;
+    }
+
+    /// Whether the commit check passes the ops of rollback scope `scope`, or `None`
+    /// when the scope is no longer intact. Holds the transaction lock from the
+    /// intactness test through the check, so a commit or import of another thread
+    /// cannot take the transaction in between.
+    fn check_scope(&self, scope: u64, origin: &str) -> Option<bool> {
+        let check = self.commit_check.lock().clone();
+        let mut guard = self.txn.lock();
+        let txn = guard
+            .as_mut()
+            .filter(|txn| txn.rollback_scope_is_intact(scope))?;
+        txn.mark_scope_checked(scope);
+        Some(check.is_none_or(|check| txn.check_scope(scope, origin, &check)))
+    }
+
+    /// Runs `f`, then commits its ops with `origin` if `f` returns `Ok` and the commit
+    /// check ([`Self::set_commit_check`]) passes them.
+    ///
+    /// Otherwise its ops are undone and become no change: the state, the version and
+    /// the next op id are as before `f`. Pending ops from before are committed first,
+    /// unchecked. Returns `Ok(None)` when the check refused.
+    ///
+    /// A commit of another thread, also the implicit one of an import or a snapshot
+    /// export, waits until the checked commit ends; an update export exports the
+    /// committed ops only. A write of another thread waits up to 5 seconds, then
+    /// fails. If `f` panics, its ops are undone.
+    ///
+    /// # Errors
+    ///
+    /// The error of `f`, or [`LoroError::TransactionError`] when the doc cannot edit,
+    /// a checked commit already runs, or `f` committed or another thread wrote while
+    /// it ran (then nothing could be undone and the ops stay pending).
+    pub fn commit_checked<T, E: From<LoroError>>(
+        &self,
+        origin: &str,
+        f: impl FnOnce() -> Result<T, E>,
+    ) -> Result<Option<T>, E> {
+        /// Undoes the scope's ops if `f` panics.
+        struct Guard<'a>(&'a LoroDoc, Option<crate::pre_commit::CheckedScope>);
+        impl Drop for Guard<'_> {
+            fn drop(&mut self) {
+                if let Some(scope) = self.1.take() {
+                    let _ = self.0.end_checked(scope, "", false);
+                }
+            }
+        }
+        let mut guard = Guard(self, Some(self.begin_checked()?));
+        let out = f();
+        let scope = guard.1.take().expect("taken only here");
+        // A broken scope is never kept: `end_checked` reports it.
+        let keep = out.is_ok() && self.check_checked(&scope, origin).unwrap_or(false);
+        self.end_checked(scope, origin, keep)?;
+        out.map(|v| keep.then_some(v))
+    }
+
+    /// Opens a checked commit: the ops from here to [`Self::end_checked`] are one change.
+    ///
+    /// The scope API of [`Self::commit_checked`], for a caller that cannot wrap its
+    /// write in a closure. Pending ops from before are committed first, unchecked.
+    ///
+    /// # Errors
+    ///
+    /// [`LoroError::TransactionError`] when the doc cannot edit or a checked commit
+    /// already runs.
+    pub fn begin_checked(&self) -> LoroResult<crate::pre_commit::CheckedScope> {
+        let already = || LoroError::TransactionError("a checked commit already runs".into());
+        // The commit below would be refused inside a scope of this thread.
+        if self.in_own_scope() {
+            return Err(already());
+        }
+        // Commits the pending ops (after another thread's scope ended), then opens
+        // the scope under the same guard: no other scope can begin in between.
+        // Like an implicit commit, it keeps the next commit's options (message,
+        // timestamp) of an empty txn for the scope's commit.
+        let (options, guard) =
+            self.commit_internal(CommitOptions::new().immediate_renew(false), true);
+        let mut guard = guard.expect("a commit that does not renew returns its guard");
+        if !self.can_edit() {
+            drop(guard);
+            self.renew_txn_if_auto_commit(options);
+            return Err(LoroError::EditWhenDetached);
+        }
+        if guard.is_none() {
+            // Like the handlers' `with_txn`, which the first op would call.
+            if !cfg!(target_arch = "wasm32") {
+                self.auto_commit.store(true, Release);
+            }
+            if self.auto_commit.load(Acquire) {
+                *guard = self.auto_commit_txn(options);
+            }
+        }
+        (guard.as_mut())
+            .and_then(|txn| self.begin_apply_diff_scope_with_txn(txn))
+            .map(crate::pre_commit::CheckedScope)
+            .ok_or_else(already)
+    }
+
+    /// Returns whether the commit check passes the ops of `scope` so far.
+    ///
+    /// # Errors
+    ///
+    /// [`LoroError::TransactionError`] when its ops were committed or mixed with
+    /// another thread's.
+    pub fn check_checked(
+        &self,
+        scope: &crate::pre_commit::CheckedScope,
+        origin: &str,
+    ) -> LoroResult<bool> {
+        if self.scope_moved(scope) {
+            return Err(moved_scope());
+        }
+        self.check_scope(scope.0, origin).ok_or_else(broken_scope)
+    }
+
+    /// A scope's ops are told from others' by the OS thread: a scope that
+    /// moved to another thread (an `.await` inside it) would refuse its own ops.
+    /// Whether `scope` runs and began on another thread than this one.
+    fn scope_moved(&self, scope: &crate::pre_commit::CheckedScope) -> bool {
+        (self.txn.lock().as_ref())
+            .is_some_and(|t| t.has_foreign_rollback_scope() && t.rollback_scope_is_intact(scope.0))
+    }
+
+    /// Ends `scope`: commits its ops with `origin` if `commit`, or undoes them.
+    ///
+    /// The commit runs under the guard that ends the scope, so no other thread
+    /// commits or writes in between. A scope never checked commits unchecked.
+    ///
+    /// # Errors
+    ///
+    /// [`LoroError::TransactionError`] when its ops were committed (by an implicit
+    /// commit of this thread), or, to commit, when it gained ops since
+    /// [`Self::check_checked`], or when it ends on another thread than it began
+    /// on. Nothing is committed then; the ops of a scope that is still intact are
+    /// undone.
+    pub fn end_checked(
+        &self,
+        scope: crate::pre_commit::CheckedScope,
+        origin: &str,
+        commit: bool,
+    ) -> LoroResult<()> {
+        // Continued on another thread: fail closed, its ops are undone.
+        if self.scope_moved(&scope) {
+            self.rollback_apply_diff_scope(scope.0)?;
+            return Err(moved_scope());
+        }
+        if !self.scope_is_intact(scope.0) {
+            self.end_apply_diff_scope(scope.0);
+            return Err(broken_scope());
+        }
+        if commit {
+            let options = CommitOptions::new().origin(origin).immediate_renew(true);
+            match self.commit_ending_scope(options, false, Some(scope.0)) {
+                Ok(_) => return Ok(()),
+                // Grown since the check: undo, as a refusal does.
+                Err(err) => {
+                    self.rollback_apply_diff_scope(scope.0)?;
+                    return Err(err);
+                }
+            }
+        }
+        self.rollback_apply_diff_scope(scope.0)
+    }
+
+    /// Whether rollback scope `scope` holds only its own ops, all pending.
+    fn scope_is_intact(&self, scope: u64) -> bool {
+        (self.txn.lock().as_ref()).is_some_and(|txn| txn.rollback_scope_is_intact(scope))
+    }
+
 
     pub(crate) fn cleanup_rollback_transient_caches(&self, err: &LoroError) {
         let max_doc_bytes = self.memory_budget.lock().max_doc_bytes;
@@ -4124,6 +4464,7 @@ impl LoroDoc {
     /// and fail here. The doc then stays detached at its version and usable. It also
     /// fails while a manual transaction is open, see [`Self::checkout`].
     pub fn try_checkout_to_latest(&self) -> LoroResult<()> {
+        self.refuse_in_own_scope()?;
         self.with_barrier(|| {
             if !self.is_detached() {
                 return Ok(());
@@ -4189,6 +4530,7 @@ impl LoroDoc {
         // Checked here and not in `_checkout_without_emitting`: undo, `checkout_to_latest`
         // and the exporters call that and cannot return this error.
         self.oplog.lock().check_history_parsable()?;
+        self.refuse_in_own_scope()?;
         let was_detached = self.is_detached();
         let (options, guard) = self.implicit_commit_then_stop();
         let result = self._checkout_without_emitting(frontiers, true, true);
@@ -4743,7 +5085,11 @@ impl LoroDoc {
         reject_partial_history: bool,
     ) -> Result<Vec<u8>, LoroEncodeError> {
         self.touch_access_tick();
-        self.with_barrier(|| {
+        let updates = matches!(
+            mode,
+            ExportMode::Updates { .. } | ExportMode::UpdatesInRange { .. }
+        );
+        let run = || {
             if reject_partial_history {
                 self.oplog.lock().check_history_parsable()?;
             }
@@ -4764,7 +5110,19 @@ impl LoroDoc {
                 self.oplog.lock().check_history_parsable()?;
             }
             Ok(ans)
-        })
+        };
+        // An update export reads the op log only, so it needs no commit: while a
+        // rollback scope runs, of this thread or another, it exports the committed
+        // ops and leaves the scope's ops pending, checked when the scope ends. The
+        // test and the commit run under one guard, so it never waits for a scope.
+        if updates {
+            return match self.commit_unless_scope() {
+                Some((options, guard)) => self.run_stopped(options, guard, run),
+                None => run(),
+            };
+        }
+        self.refuse_in_own_scope()?;
+        self.with_barrier(run)
     }
 
     /// Export received remote changes waiting for causal dependencies, excluding
@@ -5747,6 +6105,8 @@ impl Drop for BatchImportGuard<'_> {
 pub struct CommitWhenDrop<'a> {
     doc: &'a LoroDoc,
     default_options: CommitOptions,
+    /// The checked rollback scope of the undo, ended under the commit's guard.
+    scope: Option<u64>,
 }
 
 impl Drop for CommitWhenDrop<'_> {
@@ -5757,8 +6117,20 @@ impl Drop for CommitWhenDrop<'_> {
                 txn.set_default_options(std::mem::take(&mut self.default_options));
             };
         }
-
-        self.doc.commit_then_renew();
+        let Some(scope) = self.scope.take() else {
+            self.doc.commit_then_renew();
+            return;
+        };
+        // Ops added since the check (or a panic) undo the undo's ops.
+        let config = CommitOptions::new().immediate_renew(true);
+        if std::thread::panicking()
+            || (self.doc)
+                .commit_ending_scope(config, false, Some(scope))
+                .is_err()
+        {
+            warn!("the checked ops of an undo changed after the check; undone");
+            let _ = self.doc.rollback_apply_diff_scope(scope);
+        }
     }
 }
 
@@ -10354,4 +10726,98 @@ mod reclamation_work_tests {
         assert!(after.total_bytes <= max_doc);
         assert_eq!(doc.get_text("big").to_string(), "");
     }
+}
+
+/// What a commit does with rollback scopes, see [`LoroDoc::commit_internal_inner`].
+#[derive(Default)]
+struct CommitScope {
+    /// Ends this rollback scope under the commit's guard.
+    end_scope: Option<u64>,
+    /// Commits nothing while a rollback scope runs.
+    unless_scope: bool,
+    /// Enforces the memory budget (`LoroDoc::try_commit`).
+    enforce_budget: bool,
+}
+
+/// How long a write of another thread waits for a running rollback scope (a
+/// checked commit, an `apply_diff` or an undo) before it fails; a commit of
+/// another thread logs a warning after each such span and goes on waiting.
+pub(crate) const SCOPE_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// The pause before the next look at the transaction, or `None` to commit now.
+///
+/// A commit, also the implicit one of an import, a snapshot export or a
+/// checkout, takes the whole pending transaction. While another thread's
+/// rollback scope runs in it, that would commit the scope's ops unchecked, so
+/// the commit waits for the scope to end, however long that takes: a scope is
+/// ended by the code that began it (`commit_checked` also on a panic). An
+/// update export does not wait: it exports the committed ops only. The scope's
+/// own thread never waits.
+fn scope_wait(
+    txn: &Option<Transaction>,
+    since: &mut Option<std::time::Instant>,
+) -> Option<std::time::Duration> {
+    let txn = txn.as_ref()?;
+    if cfg!(target_arch = "wasm32") || !txn.has_foreign_rollback_scope() {
+        return None;
+    }
+    let start = since.get_or_insert_with(std::time::Instant::now);
+    let waited = start.elapsed();
+    if waited >= SCOPE_WAIT {
+        warn!(
+            "a commit waits for checked commit {} of another thread ({} s)",
+            txn.rollback_scope_id().unwrap_or_default(),
+            SCOPE_WAIT.as_secs()
+        );
+        *start = std::time::Instant::now();
+    }
+    Some((waited / 4).clamp(
+        std::time::Duration::from_micros(50),
+        std::time::Duration::from_millis(1),
+    ))
+}
+
+/// Waits while a rollback scope of another thread runs in `txn`, up to
+/// [`SCOPE_WAIT`]. Returns the guard, and whether such a scope still runs.
+pub(crate) fn wait_for_foreign_scope<'a>(
+    lock: &'a LoroMutex<Option<Transaction>>,
+) -> (LoroMutexGuard<'a, Option<Transaction>>, bool) {
+    let mut since = None;
+    loop {
+        let guard = lock.lock();
+        let foreign = guard
+            .as_ref()
+            .is_some_and(|t| t.has_foreign_rollback_scope());
+        if !foreign || cfg!(target_arch = "wasm32") {
+            return (guard, foreign);
+        }
+        let start = *since.get_or_insert_with(std::time::Instant::now);
+        let waited = start.elapsed();
+        if waited >= SCOPE_WAIT {
+            return (guard, true);
+        }
+        drop(guard);
+        std::thread::sleep((waited / 4).clamp(
+            std::time::Duration::from_micros(50),
+            std::time::Duration::from_millis(1),
+        ));
+    }
+}
+
+/// The error of an import, export or checkout inside a checked commit of this
+/// thread: its implicit commit would commit the scope's ops unchecked.
+fn own_scope_commit() -> LoroError {
+    LoroError::TransactionError("a commit inside a checked commit of this thread".into())
+}
+
+/// The error of a checked commit continued on another thread than it began on.
+fn moved_scope() -> LoroError {
+    LoroError::TransactionError("a checked commit continued on another thread".into())
+}
+
+/// The error of a checked commit whose ops were committed or mixed with another thread's.
+fn broken_scope() -> LoroError {
+    LoroError::TransactionError(
+        "the checked ops were committed or mixed with another thread's".into(),
+    )
 }

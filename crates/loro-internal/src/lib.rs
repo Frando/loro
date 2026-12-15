@@ -67,6 +67,7 @@ pub mod kv_store;
 pub mod loro;
 pub mod memory;
 pub mod op;
+pub mod op_view;
 pub mod oplog;
 pub mod subscription;
 pub mod txn;
@@ -249,6 +250,8 @@ pub struct LoroDocInner {
     /// `RegistryRef` or `Transaction::commit`) do not touch this counter, so the
     /// last user handle commits lock-free without racing registry scans.
     pub(crate) user_handles: crate::sync::AtomicUsize,
+    /// See [`LoroDoc::set_commit_check`].
+    commit_check: crate::sync::Mutex<Option<pre_commit::CommitCheckFn>>,
 }
 
 impl Drop for LoroDocInner {
@@ -309,7 +312,10 @@ impl Drop for LoroDoc {
                 || self.inner.state.is_poisoned()
                 || self.inner.diff_calculator.is_poisoned()
                 || self.inner.memory_budget.is_poisoned();
-            if !any_poisoned {
+            // The ops of an unfinished checked commit are not committed.
+            let in_scope = !any_poisoned
+                && (self.inner.txn.lock().as_ref()).is_some_and(|t| t.has_rollback_scope());
+            if !any_poisoned && !in_scope {
                 let guard = ReleaseOnUnwind(&mut self.inner);
                 let _ = self.implicit_commit_then_stop();
                 std::mem::forget(guard);
