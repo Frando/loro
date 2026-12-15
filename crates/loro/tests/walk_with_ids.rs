@@ -125,3 +125,65 @@ fn walk_does_not_activate_copied_or_replaced_markers() {
     m.insert("c", LoroValue::Binary(vec![0; 8].into())).unwrap();
     assert!(matches!(entries(&m)[0].1, ValueOrContainer::Value(_)));
 }
+
+#[test]
+fn text_and_marks_match_the_delta() {
+    let d = doc(1);
+    d.config_text_style(loro::StyleConfigMap::default_rich_text_config());
+    let t = d.get_map("m").ensure_mergeable_text("t").unwrap();
+    t.insert(0, "héllo wörld").unwrap();
+    t.mark(1..4, "bold", true).unwrap();
+    t.mark(2..8, "link", "x").unwrap();
+    t.unmark(6..7, "link").unwrap();
+    d.commit();
+    // Typed one character at a time inside the link by another peer, so the run of the link
+    // spans many chunks.
+    let e = doc(2);
+    e.import(&d.export(ExportMode::all_updates()).unwrap())
+        .unwrap();
+    let te = e.get_map("m").ensure_mergeable_text("t").unwrap();
+    for (i, c) in "abc".chars().enumerate() {
+        te.insert(4 + i, &c.to_string()).unwrap();
+        e.commit();
+    }
+    sync(&d, &e);
+    let (text, marks) = t.text_and_marks();
+    assert_eq!(text, t.to_string());
+    let mut want = Vec::new();
+    let mut at = 0;
+    for d in t.to_delta() {
+        let loro::TextDelta::Insert { insert, attributes } = d else {
+            continue;
+        };
+        let end = at + insert.chars().count();
+        for (k, v) in attributes.into_iter().flatten() {
+            if v != LoroValue::Null {
+                want.push((k, v, at, end));
+            }
+        }
+        at = end;
+    }
+    let mut got: Vec<_> = (marks.into_iter())
+        .map(|m| (m.key.to_string(), m.value, m.start, m.end))
+        .collect();
+    // Runs of equal styles may split where the delta joins them; compare per position.
+    let spread = |v: &mut Vec<(String, LoroValue, usize, usize)>| {
+        let mut out: Vec<_> = (v.drain(..))
+            .flat_map(|(k, val, s, e)| (s..e).map(move |i| (k.clone(), val.clone(), i)))
+            .collect();
+        out.sort_by(|a, b| (&a.0, a.2).cmp(&(&b.0, b.2)));
+        out
+    };
+    assert_eq!(
+        got.len(),
+        want.len(),
+        "one mark per run of equal styles, as the delta"
+    );
+    let got = spread(&mut got);
+    assert_eq!(got, spread(&mut want));
+    assert_eq!(
+        got.len(),
+        6 + 8,
+        "bold and link each grow by the 3 inserted characters"
+    );
+}

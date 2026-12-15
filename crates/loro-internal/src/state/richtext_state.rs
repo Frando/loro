@@ -1094,6 +1094,15 @@ impl RichtextState {
         self.len(PosType::Unicode)
     }
 
+    /// See [`crate::handler::TextHandler::text_and_marks`].
+    pub fn text_and_marks(&mut self) -> (String, Vec<crate::handler::TextMark>) {
+        // Packed text has no marks.
+        if let Some(p) = self.try_packed() {
+            return (p.plain_string(), Vec::new());
+        }
+        self.state.get_mut().text_and_marks()
+    }
+
     #[inline]
     pub fn get_richtext_value(&mut self) -> LoroValue {
         if let Some(p) = self.try_packed() {
