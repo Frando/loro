@@ -4072,7 +4072,9 @@ impl MapHandler {
 pub(crate) fn lock_or_start_txn<'a>(
     doc: &'a LoroDoc,
 ) -> LoroResult<crate::lock::LoroMutexGuard<'a, Option<Transaction>>> {
-    let mut txn = doc.txn.lock();
+    // A write of another thread waits for a running checked commit; after the
+    // wait the op is refused (`Transaction::apply_local_op`), it never joins it.
+    let (mut txn, _) = crate::loro::wait_for_foreign_scope(&doc.txn);
     loop {
         if txn.is_some() {
             return Ok(txn);
@@ -4083,7 +4085,8 @@ pub(crate) fn lock_or_start_txn<'a>(
             #[cfg(loom)]
             loom::thread::yield_now();
             doc.try_start_auto_commit()?;
-            txn = doc.txn.lock();
+            // A scope of another thread may have begun since: wait for it too.
+            txn = crate::loro::wait_for_foreign_scope(&doc.txn).0;
         }
     }
 }
