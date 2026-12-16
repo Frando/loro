@@ -894,7 +894,12 @@ pub(super) fn decode_block_bytes_once(
     if covered(&header) {
         return Ok(None);
     }
-    Ok(Some(decode_block_from_doc(&doc, bytes.len(), arena, &header)?))
+    Ok(Some(decode_block_from_doc(
+        &doc,
+        bytes.len(),
+        arena,
+        &header,
+    )?))
 }
 
 /// `encoded_len` is the size of the block's bytes, which bounds how far its
@@ -1740,10 +1745,7 @@ mod test {
         // The receiver refuses timestamps beyond MAX_ABS_TIMESTAMP, whose
         // deltas can overflow the block encoder.
         let max = crate::oplog::known_history::MAX_ABS_TIMESTAMP;
-        for (i, ts) in [0i64, 1, -1, -123456789, -max, max]
-            .into_iter()
-            .enumerate()
-        {
+        for (i, ts) in [0i64, 1, -1, -123456789, -max, max].into_iter().enumerate() {
             doc.set_next_commit_options(
                 crate::loro::CommitOptions::new()
                     .timestamp(ts)

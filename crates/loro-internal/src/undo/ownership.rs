@@ -217,6 +217,7 @@ pub(crate) fn keep_owned(
     let rule = &step.rule;
     let styles =
         text_styles::restyle_text_diffs(doc, diff, step.span, step.has_style_ops, rule, view);
+    clear_kept_new_nodes(doc, step, diff, &view.map);
     let keys = keep_owned_map_keys(doc, diff, rule, &view.map);
     let tree_restores = keep_owned_tree_positions(doc, diff, rule, &view.map, step.tree_placed_by);
     Owned {
@@ -495,6 +496,71 @@ fn append_copies(doc: &LoroDoc, diff: &mut DiffBatch, copies: Vec<ContainerID>) 
         let cid = doc.arena.idx_to_id(idx).unwrap();
         if !diff.cid_to_events.contains_key(&cid) {
             diff.upsert(cid, child_diff);
+        }
+    }
+}
+
+/// A node the step created stays where another peer moved it (rule 1 drops
+/// its `Delete`), but the inverse has no diff for the containers the step
+/// created (`drop_containers_created_in`), so the step's writes inside the
+/// node would stay. Unset every key of such a node's metadata; rule 1 then
+/// keeps only the keys the step still owns.
+fn clear_kept_new_nodes(
+    doc: &LoroDoc,
+    step: &Step,
+    diff: &mut DiffBatch,
+    container_remap: &FxHashMap<ContainerID, ContainerID>,
+) {
+    let mut kept = Vec::new();
+    {
+        let mut state = doc.app_state().lock();
+        for (cid, d) in diff.cid_to_events.iter() {
+            let Diff::Tree(items) = d else {
+                continue;
+            };
+            let Some(idx) = doc.arena.id_to_idx(resolve(container_remap, cid)) else {
+                continue;
+            };
+            if !state.recovery(idx).keeps_state() {
+                continue;
+            }
+            let Some(tree) = state.container_state_mut(idx).as_tree_state() else {
+                continue;
+            };
+            for item in items.iter() {
+                let created = step
+                    .span
+                    .contains(ID::new(item.target.peer, item.target.counter));
+                if created
+                    && matches!(item.action, TreeExternalDiff::Delete { .. })
+                    && tree
+                        .get_last_move_idlp(&item.target)
+                        .is_some_and(|winner| !step.rule.owns_position(winner))
+                {
+                    kept.push(item.target.associated_meta_container());
+                }
+            }
+        }
+    }
+    let mut state = doc.state.lock();
+    for meta in kept {
+        let Some(idx) = doc.arena.id_to_idx(&meta) else {
+            continue;
+        };
+        let mut unset = crate::delta::ResolvedMapDelta::default();
+        state.with_state(idx, |s| {
+            if let Some(map) = s.as_map_state() {
+                for (key, value) in map.iter() {
+                    if value.value.is_some() {
+                        unset
+                            .updated
+                            .insert(key.clone(), ResolvedMapValue::new_unset());
+                    }
+                }
+            }
+        });
+        if !unset.updated.is_empty() {
+            diff.upsert(meta, Diff::Map(unset));
         }
     }
 }

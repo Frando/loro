@@ -2859,7 +2859,6 @@ impl LoroDoc {
         (self.txn.lock().as_ref()).is_some_and(|txn| txn.rollback_scope_is_intact(scope))
     }
 
-
     pub(crate) fn cleanup_rollback_transient_caches(&self, err: &LoroError) {
         let max_doc_bytes = self.memory_budget.lock().max_doc_bytes;
         let is_global_err = err
